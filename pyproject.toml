@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dnswatch"
+version = "0.1.0"
+description = "企业 DNS 异常监测、TLS 与网页证据验证"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115,<1",
+    "uvicorn>=0.30,<1",
+    "Jinja2>=3.1.6,<4",
+    "dnspython>=2.7,<3",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10", "pytest-asyncio>=0.24,<2", "httpx>=0.27,<1"]
+
+[project.scripts]
+dnswatch = "dnswatch.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["dnswatch*"]
+
+[tool.setuptools.package-data]
+dnswatch = ["templates/*.html", "static/*.js", "static/*.css"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

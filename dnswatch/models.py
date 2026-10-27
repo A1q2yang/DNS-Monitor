@@ -1,0 +1,124 @@
+"""Validated configuration models used by the API and command line."""
+
+import ipaddress
+import re
+from urllib.parse import urlsplit
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+def normalize_domain(value: str) -> str:
+    value = value.strip().rstrip(".").lower()
+    if not value or any(c in value for c in "/:@?#\\\r\n\x00"):
+        raise ValueError("请输入域名，不包含协议、端口或路径")
+    try:
+        value = value.encode("idna").decode("ascii")
+        ipaddress.ip_address(value)
+    except UnicodeError as exc:
+        raise ValueError("域名格式不正确") from exc
+    except ValueError:
+        pass
+    else:
+        raise ValueError("监控目标必须是域名，不能直接填写 IP")
+    labels = value.split(".")
+    if len(value) > 253 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+        raise ValueError("域名格式不正确")
+    return value
+
+
+class TargetInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    domain: str
+    interval_seconds: int = Field(default=300, ge=30, le=86400)
+    https_path: str = Field(default="/", max_length=2048)
+    expected_title: str = Field(default="", max_length=500)
+    expected_text: str = Field(default="", max_length=2000)
+    allowed_redirect_hosts: list[str] = Field(default_factory=list, max_length=20)
+    allow_private: bool = False
+    enabled: bool = True
+    content_similarity: float = Field(default=0.65, ge=0.1, le=1.0)
+
+    @field_validator("domain")
+    @classmethod
+    def domain_valid(cls, value: str) -> str:
+        return normalize_domain(value)
+
+    @field_validator("https_path")
+    @classmethod
+    def path_valid(cls, value: str) -> str:
+        if not value.startswith("/") or value.startswith("//") or any(ord(c) < 33 or ord(c) == 127 for c in value) or "\\" in value or "#" in value:
+            raise ValueError("HTTPS 路径须以单个 / 开头，不能含控制字符")
+        try:
+            value.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise ValueError("路径中的中文请先进行 URL 编码") from exc
+        return value
+
+    @field_validator("allowed_redirect_hosts")
+    @classmethod
+    def hosts_valid(cls, values: list[str]) -> list[str]:
+        return sorted(set(normalize_domain(value) for value in values))
+
+
+class ResolverInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=80)
+    address: str
+    port: int = Field(default=53, ge=1, le=65535)
+    role: str = "monitored"
+    transport: str = "udp"
+    doh_url: str = Field(default="", max_length=2048)
+    enabled: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def name_valid(cls, value: str) -> str:
+        value = value.strip()
+        if not value or any(ord(c) < 32 for c in value):
+            raise ValueError("请输入 DNS 名称")
+        return value
+
+    @field_validator("address")
+    @classmethod
+    def address_valid(cls, value: str) -> str:
+        try:
+            address = ipaddress.ip_address(value.strip())
+        except ValueError as exc:
+            raise ValueError("DNS 地址必须是固定 IPv4 或 IPv6 地址") from exc
+        if address.is_unspecified or address.is_multicast or address.is_link_local or "%" in value:
+            raise ValueError("DNS 地址不能是未指定、多播或链路本地地址")
+        # Loopback is allowed here for a local recursive DNS; web probes forbid it.
+        return str(address)
+
+    @model_validator(mode="after")
+    def resolver_valid(self) -> "ResolverInput":
+        if self.role not in {"monitored", "reference"}:
+            raise ValueError("DNS 角色必须为 monitored 或 reference")
+        if self.transport not in {"udp", "tcp", "doh"}:
+            raise ValueError("传输协议必须为 UDP、TCP 或 DoH")
+        if self.role == "reference" and self.transport != "doh":
+            raise ValueError("参照 DNS 必须使用经过证书验证的 DoH")
+        if self.transport == "doh":
+            parts = urlsplit(self.doh_url)
+            if parts.scheme != "https" or not parts.hostname or parts.username or parts.password or parts.fragment:
+                raise ValueError("DoH URL 必须为无凭据的 HTTPS 地址")
+            if parts.port not in {None, 443}:
+                raise ValueError("DoH 仅支持 HTTPS 443 端口")
+            normalize_domain(parts.hostname)
+            if any(ord(c) < 32 or ord(c) == 127 for c in self.doh_url) or "\\" in self.doh_url:
+                raise ValueError("DoH URL 不能含控制字符或反斜杠")
+            if not ipaddress.ip_address(self.address).is_global:
+                raise ValueError("参照 DoH 的固定引导 IP 必须是公网地址")
+        return self
+
+
+class BaselineApproval(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    observation_id: int = Field(gt=0)
+    ip: str
+    expires_days: int = Field(default=90, ge=1, le=365)
+
+    @field_validator("ip")
+    @classmethod
+    def ip_valid(cls, value: str) -> str:
+        return str(ipaddress.ip_address(value))
