@@ -3,19 +3,24 @@
 import asyncio
 from contextlib import suppress
 import logging
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
 from .config import Settings
 from .db import Database, now_utc
+from .notify import send_pending
 from .probes import inspect_endpoint, query_dns
+from .ranges import load_networks, refresh_if_due
 from .rules import evaluate
 
 log = logging.getLogger(__name__)
 
 TARGET_EVIDENCE_FIELDS = (
     "domain", "https_path", "expected_title", "expected_text",
-    "allowed_redirect_hosts", "allow_private", "content_similarity", "enabled", "revision",
+    "allowed_redirect_hosts", "allow_private", "content_similarity",
+    "content_mode", "strict_assets", "text_similarity", "structure_similarity", "ip_families",
+    "official_ranges", "enabled", "revision",
 )
 RESOLVER_EVIDENCE_FIELDS = ("address", "port", "role", "transport", "doh_url", "enabled", "revision")
 
@@ -56,11 +61,13 @@ async def collect_target(db: Database, settings: Settings, target_id: int, owner
     if not monitored:
         raise ValueError("请先配置至少一台启用的被监控 DNS")
     slots = asyncio.Semaphore(settings.concurrency)
+    families = {"auto": ("A", "AAAA"), "ipv4": ("A",), "ipv6": ("AAAA",)}.get(
+        str(target.get("ip_families") or "auto"), ("A", "AAAA"))
 
     async def resolve(resolver):
         async with slots:
             try:
-                result = await asyncio.wait_for(query_dns(target["domain"], resolver, timeout=settings.timeout), timeout=settings.timeout * 10 + 2)
+                result = await asyncio.wait_for(query_dns(target["domain"], resolver, timeout=settings.timeout, families=families), timeout=settings.timeout * 10 + 2)
             except Exception as exc:
                 result = {"status": "error", "error": f"{type(exc).__name__}: {exc}", "ips": [], "records": [], "queries": [], "checked_at": now_utc()}
             result.update({"resolver_id": resolver["id"], "resolver_name": resolver["name"], "role": resolver["role"], "address": resolver["address"], "source_host": urlsplit(resolver["doh_url"]).hostname if resolver["doh_url"] else ""})
@@ -70,11 +77,12 @@ async def collect_target(db: Database, settings: Settings, target_id: int, owner
     monitored_results = responses[:len(monitored)]
     reference_results = responses[len(monitored):]
     all_ips = sorted({ip for answer in monitored_results for ip in answer.get("ips", [])})
+    probe_timeout = float(target.get("request_timeout") or settings.timeout)
 
     async def inspect(ip):
         async with slots:
             try:
-                return await asyncio.wait_for(inspect_endpoint(target["domain"], ip, target, timeout=settings.timeout, max_bytes=settings.max_response_bytes), timeout=settings.timeout * 5 + 2)
+                return await asyncio.wait_for(inspect_endpoint(target["domain"], ip, target, timeout=probe_timeout, max_bytes=settings.max_response_bytes), timeout=probe_timeout * 5 + 2)
             except Exception as exc:
                 return {"ip": ip, "tls": {"status": "unknown", "reason": f"{type(exc).__name__}: {exc}"}, "content": {"status": "unknown", "reason": "探测未完成"}, "checked_at": now_utc()}
 
@@ -87,8 +95,10 @@ async def collect_target(db: Database, settings: Settings, target_id: int, owner
     for resolver, answer in zip(monitored, monitored_results):
         checks = [endpoint_map[ip] for ip in answer.get("ips", []) if ip in endpoint_map]
         baseline = db.baselines(target_id, resolver["id"])
+        history = db.recent_fingerprints(target_id, resolver["id"])
+        official = load_networks(db, target["official_ranges"], settings.range_max_age_hours) if target.get("official_ranges") else None
         target["_now"] = now_utc()
-        result = evaluate(target, answer, reference_results, checks, baseline)
+        result = evaluate(target, answer, reference_results, checks, baseline, history, official)
         config = evidence_config(target, resolver)
         result["config_snapshot"] = config
         result["reference_snapshot"] = reference_snapshot
@@ -103,7 +113,7 @@ async def collect_target(db: Database, settings: Settings, target_id: int, owner
         # Learning is never sufficient to trust an answer. Independently checked
         # candidates may enter a versioned baseline from the first day onwards.
         safe = unchanged and result["severity"] in {"normal", "low"} and result.get("baseline_eligible") and answer["status"] == "ok"
-        safe = safe and all(check.get("tls", {}).get("status") == "pass" and check.get("content", {}).get("status") != "fail" for check in checks)
+        safe = safe and all(check.get("skipped") or (check.get("tls", {}).get("status") == "pass" and check.get("content", {}).get("status") != "fail") for check in checks)
         if safe:
             existing_ips = {item["ip"] for item in baseline}
             for ip in result.get("candidate_ips", []):
@@ -121,15 +131,30 @@ async def run_worker(db: Database, settings: Settings, *, once: bool = False, sc
         while True:
             await asyncio.sleep(5)
             if not db.heartbeat(owner):
-                raise RuntimeError("采集 Worker 丢失租约")
+                if db.acquire_worker(owner):
+                    log.warning("采集 Worker 租约已过期，已重新获取（可能是主机休眠）")
+                    continue
+                raise RuntimeError("采集 Worker 丢失租约，已有其他 Worker 接管")
 
     heartbeat = asyncio.create_task(refresh())
     active_job = None
     first_iteration = True
+    last_notification = 0.0
+    last_range_refresh = time.monotonic()
+    await refresh_if_due(db, settings)
     try:
         while True:
             if heartbeat.done():
                 heartbeat.result()
+            if time.monotonic() - last_range_refresh >= 6 * 3600:
+                last_range_refresh = time.monotonic()
+                await refresh_if_due(db, settings)
+            if time.monotonic() - last_notification >= 5:
+                last_notification = time.monotonic()
+                try:
+                    await send_pending(db, settings)
+                except Exception:
+                    log.exception("邮件通知发送失败")
             if schedule and (not once or first_iteration):
                 db.enqueue_due()
             first_iteration = False
@@ -143,9 +168,11 @@ async def run_worker(db: Database, settings: Settings, *, once: bool = False, sc
                 await collect_target(db, settings, active_job["target_id"], owner=owner)
             except Exception as exc:
                 log.exception("采集任务失败 %s", active_job["id"])
-                db.finish_job(active_job["id"], f"{type(exc).__name__}: {exc}"[:1000], owner=owner)
+                with suppress(RuntimeError):
+                    db.finish_job(active_job["id"], f"{type(exc).__name__}: {exc}"[:1000], owner=owner)
             else:
-                db.finish_job(active_job["id"], owner=owner)
+                with suppress(RuntimeError):
+                    db.finish_job(active_job["id"], owner=owner)
             active_job = None
     finally:
         heartbeat.cancel()

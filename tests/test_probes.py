@@ -310,13 +310,107 @@ def test_bounded_chunked_and_content_length_reads():
     run(invoke())
 
 
-def test_compressed_response_and_ambiguous_framing_are_rejected():
+def test_unreachable_address_family_is_skipped_not_unknown():
+    for code in (10051, 10022):
+        error = OSError(code, "network is unreachable")
+        with patch.object(probes, "_connect_tls", new=AsyncMock(side_effect=error)):
+            result = run(probes.inspect_endpoint("example.com", "2603:1047:1:168::12", {}))
+        assert result["skipped"] is True
+        assert result["tls"]["status"] == "skipped"
+        assert result["tls"]["reason_code"] == "family_unavailable"
+        assert result["content"]["status"] == "skipped"
+
+
+def test_dns_can_query_a_single_family():
+    async def udp(query, where, **kwargs):
+        return response_for(query)
+
+    with patch.object(probes.dns.asyncquery, "udp", side_effect=udp) as mock:
+        result = run(probes.query_dns("example.com", {"address": "1.1.1.1"}, families=("A",)))
+    assert mock.call_count == 1
+    assert {item["qtype"] for item in result["queries"]} == {"A"}
+    assert result["status"] == "ok"
+
+
+def test_compressed_body_is_decoded_with_size_limit():
+    import gzip
+    import zlib
+
+    assert probes._decode_body(gzip.compress(b"hello world"), "gzip", 100) == (b"hello world", False)
+    assert probes._decode_body(zlib.compress(b"hello"), "deflate", 100) == (b"hello", False)
+    decoded, truncated = probes._decode_body(gzip.compress(b"x" * 4096), "gzip", 128)
+    assert decoded == b"x" * 128 and truncated
+    with pytest.raises(ValueError, match="Unsupported"):
+        probes._decode_body(b"data", "br", 100)
+
+
+def test_ambiguous_framing_is_rejected():
     async def invoke():
-        with pytest.raises(ValueError, match="compressed"):
-            await probes._read_body(reader_for(b""), {"content-encoding": "gzip"}, 100)
         with pytest.raises(ValueError, match="ambiguous"):
             await probes._read_body(reader_for(b""), {"transfer-encoding": "chunked", "content-length": "5"}, 100)
     run(invoke())
+
+
+def test_html_fingerprint_collects_metadata_assets_and_structure():
+    body = b'''<html><head><title>Example Portal</title>
+      <meta name="description" content="Stable business portal">
+      <meta property="og:title" content="Example Portal">
+      <link rel="canonical" href="https://example.com/">
+      <link rel="stylesheet" href="/app.css">
+      <script src="https://cdn.example/app.js" integrity="sha384-abc" nonce="n1"></script>
+      <script nonce="n2">window.x=1</script></head>
+      <body><h1>Welcome</h1><img src="https://img.example/logo.png"><form action="https://auth.example/login"></form></body></html>'''
+    with patch.object(probes, "_http_exchange", new=AsyncMock(return_value=page_response(body))):
+        result = run(probes.inspect_endpoint("example.com", "93.184.216.34", {}))
+    fingerprint = result["content"]["fingerprint"]
+    html = fingerprint["html"]
+    assert fingerprint["kind"] == "html"
+    assert html["title"] == "Example Portal"
+    assert html["meta"]["description"] == "Stable business portal"
+    assert html["meta"]["canonical"] == "https://example.com/"
+    assert html["script_hosts"] == ["cdn.example"]
+    assert html["link_hosts"] == ["example.com"]
+    assert html["img_hosts"] == ["img.example"]
+    assert html["form_hosts"] == ["auth.example"]
+    assert html["headings"] == [["h1", "Welcome"]]
+    assert "html" in html["dom_tags"] and "body" in html["dom_tags"]
+    assert html["elements"] >= 10
+    assert html["sri_sha"] and html["inline_scripts"] == 1 and html["nonce"] == 2
+
+
+def test_text_plain_response_gets_text_fingerprint():
+    body = b"User-agent: *\nDisallow: /private\nAllow: /\n"
+    response = page_response(body, headers={"content-type": "text/plain; charset=utf-8"})
+    with patch.object(probes, "_http_exchange", new=AsyncMock(return_value=response)):
+        result = run(probes.inspect_endpoint("example.com", "93.184.216.34", {}))
+    content = result["content"]
+    assert content["status"] == "pass"
+    assert content["reason_code"] == "fetched_text"
+    assert content["kind"] == "text"
+    assert "User-agent" in content["text"]
+    assert content["fingerprint"]["kind"] == "text"
+    assert content["fingerprint"]["html"] is None
+
+
+def test_redirect_response_has_redirect_fingerprint():
+    response = page_response(status=302, headers={"location": "https://evil.example/login"})
+    with patch.object(probes, "_http_exchange", new=AsyncMock(return_value=response)):
+        result = run(probes.inspect_endpoint("example.com", "93.184.216.34", {}))
+    assert result["content"]["status"] == "fail"
+    assert result["content"]["kind"] == "redirect"
+    assert result["content"]["fingerprint"]["kind"] == "redirect"
+    assert result["content"]["fingerprint"]["redirect"]["location"] == "https://evil.example/login"
+
+
+def test_inline_script_nonce_does_not_change_hash():
+    first = page_response(b'<html><head><title>X</title><script nonce="a">var x=1;</script></head></html>')
+    second = page_response(b'<html><head><title>X</title><script nonce="b">var x=1;</script></head></html>')
+    with patch.object(probes, "_http_exchange", new=AsyncMock(return_value=first)):
+        one = run(probes.inspect_endpoint("example.com", "93.184.216.34", {}))
+    with patch.object(probes, "_http_exchange", new=AsyncMock(return_value=second)):
+        two = run(probes.inspect_endpoint("example.com", "93.184.216.34", {}))
+    assert one["content"]["fingerprint"]["html"]["inline_sha"] == two["content"]["fingerprint"]["html"]["inline_sha"]
+    assert one["content"]["fingerprint"]["body_sha256"] != two["content"]["fingerprint"]["body_sha256"]
 
 
 def test_http_timeout_keeps_successful_tls_evidence():

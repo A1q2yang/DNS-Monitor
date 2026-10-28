@@ -1,5 +1,6 @@
 """Tests for evidence independence, trust provenance and safe learning."""
 
+import ipaddress
 import unittest
 
 from dnswatch.rules import evaluate
@@ -28,13 +29,42 @@ def baseline(ip=A, **changes):
     return {"ip": ip, "source": "manual", "expires_at": "2026-11-27T00:00:00Z", "content": {}, **changes}
 
 
+BASE_TEXT = "Trusted business portal with account services, product catalogue and support information. " * 3
+FAKE_TEXT = "Enter your password immediately to restore DNS settings and verify your corporate account. " * 3
+TAGS = ["html", "head", "title", "body", "header", "main", "section", "div", "p", "span", "a", "footer", "nav", "h1", "h2"]
+OTHER_TAGS = ["html", "body", "table", "tr", "td", "form", "input", "button", "select", "option", "label", "fieldset", "legend", "article", "aside"]
+
+
+def content_fingerprint(text, tags=None, kind="html", **html):
+    tags = tags or TAGS
+    data = {"title": "Example", "dom_tags": tags, "elements": len(tags), "meta": {}, "script_hosts": [],
+            "link_hosts": [], "img_hosts": [], "form_hosts": [], "inline_sha": "", "skeleton_sha": "skeleton"}
+    data.update(html)
+    return {"version": 1, "kind": kind, "body_sha256": "body", "headers": {},
+            "text": {"len": len(text), "simhash": "0" * 16, "sha256": ""},
+            "html": data if kind == "html" else None}
+
+
+def fp_endpoint(ip=A, text=BASE_TEXT, tags=None, kind="html", **html):
+    return {"ip": ip, "tls": {"status": "pass"}, "content": {
+        "status": "pass", "title": "Example", "text": text, "final_url": "https://example.com/",
+        "form_hosts": html.get("form_hosts", []), "script_hosts": html.get("script_hosts", []),
+        "fingerprint": content_fingerprint(text, tags, kind, **html)}}
+
+
+def fp_baseline(ip=A, text=BASE_TEXT, tags=None, kind="html", **html):
+    return baseline(ip, content={"text": text, "title": "Example",
+                                 "fingerprint": content_fingerprint(text, tags, kind, **html)})
+
+
 class RulesTests(unittest.TestCase):
-    def assess(self, *, settings=None, monitored=None, references=None, endpoints=None, baselines=None):
+    def assess(self, *, settings=None, monitored=None, references=None, endpoints=None, baselines=None, history=None, official=None):
         return evaluate(settings if settings is not None else target(),
                         monitored if monitored is not None else dns(A),
                         references if references is not None else [dns(A, resolver="r1"), dns(A, resolver="r2")],
                         endpoints if endpoints is not None else [endpoint()],
-                        baselines if baselines is not None else [baseline()])
+                        baselines if baselines is not None else [baseline()],
+                        history, official)
 
     def test_healthy_known_result(self):
         result = self.assess()
@@ -246,6 +276,178 @@ class RulesTests(unittest.TestCase):
         before = copy.deepcopy(data)
         evaluate(*data)
         self.assertEqual(data, before)
+
+
+    def test_fingerprint_similarity_accepts_small_publication_change(self):
+        result = self.assess(settings=target(expected_title=""), baselines=[fp_baseline()],
+                             endpoints=[fp_endpoint(text=BASE_TEXT.replace("Trusted", "Updated"))])
+        self.assertEqual(result["signals"]["content"]["status"], "pass")
+        self.assertEqual(result["severity"], "normal")
+
+    def test_fingerprint_text_replacement_fails(self):
+        result = self.assess(settings=target(expected_title=""), baselines=[fp_baseline()],
+                             endpoints=[fp_endpoint(text=FAKE_TEXT)])
+        self.assertEqual(result["signals"]["content"]["status"], "fail")
+        self.assertEqual(result["severity"], "low")
+        self.assertFalse(result["baseline_eligible"])
+
+    def test_fingerprint_structure_replacement_fails(self):
+        result = self.assess(settings=target(expected_title=""), baselines=[fp_baseline()],
+                             endpoints=[fp_endpoint(tags=OTHER_TAGS)])
+        self.assertEqual(result["signals"]["content"]["status"], "fail")
+        self.assertEqual(result["severity"], "low")
+
+    def test_new_external_form_host_escalates_to_medium(self):
+        result = self.assess(settings=target(expected_title=""), baselines=[fp_baseline(form_hosts=[])],
+                             endpoints=[fp_endpoint(form_hosts=["evil.example"])])
+        self.assertEqual(result["signals"]["content"]["status"], "fail")
+        self.assertEqual(result["severity"], "medium")
+
+    def test_new_external_script_host_respects_strict_assets(self):
+        for strict, severity in ((True, "medium"), (False, "low")):
+            with self.subTest(strict=strict):
+                result = self.assess(settings=target(expected_title="", strict_assets=strict),
+                                     baselines=[fp_baseline(script_hosts=[])],
+                                     endpoints=[fp_endpoint(script_hosts=["evil.example"])])
+                self.assertEqual(result["signals"]["content"]["status"], "fail")
+                self.assertEqual(result["severity"], severity)
+
+    def test_fingerprint_meta_change_is_low_drift(self):
+        result = self.assess(settings=target(expected_title=""),
+                             baselines=[fp_baseline(meta={"description": "old portal description"})],
+                             endpoints=[fp_endpoint(meta={"description": "new portal description"})])
+        self.assertEqual(result["signals"]["content"]["status"], "fail")
+        self.assertEqual(result["severity"], "low")
+
+    def test_history_fingerprint_supports_first_observations(self):
+        history = [{"fingerprint": content_fingerprint(BASE_TEXT), "text": BASE_TEXT, "title": "Example"}]
+        result = self.assess(settings=target(expected_title=""), baselines=[],
+                             endpoints=[fp_endpoint()], history=history)
+        self.assertEqual(result["signals"]["content"]["status"], "pass")
+        self.assertEqual(result["severity"], "low")
+
+    def test_text_mode_uses_text_fingerprint(self):
+        result = self.assess(settings=target(expected_title="", content_mode="text"),
+                             baselines=[fp_baseline(kind="text")],
+                             endpoints=[fp_endpoint(kind="text")])
+        self.assertEqual(result["signals"]["content"]["status"], "pass")
+        self.assertEqual(result["severity"], "normal")
+
+    def test_response_kind_change_fails(self):
+        result = self.assess(settings=target(expected_title=""), baselines=[fp_baseline()],
+                             endpoints=[fp_endpoint(kind="text")])
+        self.assertEqual(result["signals"]["content"]["status"], "fail")
+        self.assertEqual(result["severity"], "low")
+
+    def test_dynamic_build_tokens_remain_normal(self):
+        base = BASE_TEXT + " release build 2605p27e.20261023004318 server"
+        changed = base.replace("23004318", "23009999")
+        result = self.assess(settings=target(expected_title=""), baselines=[fp_baseline(text=base)],
+                             endpoints=[fp_endpoint(text=changed)])
+        self.assertEqual(result["signals"]["content"]["status"], "pass")
+        self.assertEqual(result["severity"], "normal")
+
+    def test_legacy_records_respect_explicit_content_mode(self):
+        text_mode = self.assess(settings=target(content_mode="text"), endpoints=[endpoint(kind="html")])
+        self.assertEqual(text_mode["signals"]["content"]["status"], "fail")
+        redirect_mode = self.assess(settings=target(content_mode="redirect"), endpoints=[endpoint(kind="html")])
+        self.assertEqual(redirect_mode["signals"]["content"]["status"], "unknown")
+
+    def test_large_page_element_cap_does_not_trigger_structure_drift(self):
+        result = self.assess(settings=target(expected_title=""), baselines=[fp_baseline(elements=1000)],
+                             endpoints=[fp_endpoint(elements=1000)])
+        self.assertEqual(result["signals"]["content"]["status"], "pass")
+        self.assertEqual(result["severity"], "normal")
+
+    def test_redirect_mode_does_not_claim_content_verification(self):
+        result = self.assess(settings=target(expected_title="", content_mode="redirect"),
+                             endpoints=[fp_endpoint()])
+        self.assertEqual(result["signals"]["content"]["status"], "unknown")
+
+
+    def test_skipped_family_does_not_invalidate_verified_content(self):
+        ipv6 = "2603:1047:1:168::12"
+        result = self.assess(
+            monitored=dns(A, ipv6),
+            references=[dns(A, ipv6, resolver="r1"), dns(A, ipv6, resolver="r2")],
+            endpoints=[endpoint(), {"ip": ipv6, "skipped": True,
+                                    "tls": {"status": "skipped"}, "content": {"status": "skipped"}}],
+            baselines=[baseline()],
+        )
+        self.assertEqual(result["signals"]["content"]["status"], "pass")
+        self.assertEqual(result["signals"]["tls"]["status"], "pass")
+        self.assertEqual(result["severity"], "normal")
+        self.assertEqual(result["signals"]["tls"]["skipped_ips"], [ipv6])
+
+    def test_skipped_family_new_ip_is_not_a_change_alert(self):
+        ipv6 = "2603:1047:1:168::12"
+        result = self.assess(
+            monitored=dns(A, ipv6),
+            references=[dns(A, ipv6, resolver="r1"), dns(A, ipv6, resolver="r2")],
+            endpoints=[endpoint(), {"ip": ipv6, "skipped": True,
+                                    "tls": {"status": "skipped"}, "content": {"status": "skipped"}}],
+            baselines=[],
+        )
+        self.assertEqual(result["signals"]["dns"]["new_ips"], [A])
+        self.assertEqual(result["signals"]["dns"]["unverified_new_ips"], [ipv6])
+        self.assertEqual(result["severity"], "low")
+
+    def test_skipped_family_reference_disagreement_is_still_low(self):
+        ipv6 = "2603:1047:1:168::12"
+        result = self.assess(
+            monitored=dns(A, ipv6),
+            references=[dns(A, resolver="r1"), dns(A, resolver="r2")],
+            endpoints=[endpoint(), {"ip": ipv6, "skipped": True,
+                                    "tls": {"status": "skipped"}, "content": {"status": "skipped"}}],
+            baselines=[baseline()],
+        )
+        self.assertEqual(result["signals"]["dns"]["reference_disagreement"], [ipv6])
+        self.assertEqual(result["signals"]["content"]["status"], "pass")
+        self.assertEqual(result["severity"], "low")
+
+    def test_only_skipped_addresses_remain_unknown(self):
+        ipv6 = "2603:1047:1:168::12"
+        result = self.assess(
+            monitored=dns(ipv6),
+            references=[dns(ipv6, resolver="r1"), dns(ipv6, resolver="r2")],
+            endpoints=[{"ip": ipv6, "skipped": True,
+                        "tls": {"status": "skipped"}, "content": {"status": "skipped"}}],
+            baselines=[],
+        )
+        self.assertEqual(result["signals"]["tls"]["status"], "unknown")
+        self.assertEqual(result["signals"]["content"]["status"], "unknown")
+        self.assertEqual(result["severity"], "unknown")
+
+
+    def test_official_range_pass(self):
+        official = {"network": [ipaddress.ip_network("93.184.216.0/24")]}
+        result = self.assess(settings=target(official_ranges="microsoft365"), official={
+            "networks": official["network"], "source": "microsoft365", "fetched_at": NOW, "stale": False})
+        self.assertEqual(result["signals"]["dns"]["official_ranges"]["status"], "pass")
+        self.assertEqual(result["severity"], "normal")
+
+    def test_official_range_mismatch_is_medium(self):
+        result = self.assess(settings=target(official_ranges="microsoft365"), monitored=dns(B),
+                             baselines=[baseline(B)], endpoints=[endpoint(B)],
+                             official={"networks": [ipaddress.ip_network("93.184.216.0/24")],
+                                       "source": "microsoft365", "fetched_at": NOW, "stale": False})
+        self.assertEqual(result["signals"]["dns"]["official_ranges"]["status"], "fail")
+        self.assertIn(B, result["signals"]["dns"]["official_ranges"]["outside_ips"])
+        self.assertEqual(result["severity"], "medium")
+        self.assertEqual(result["candidate_ips"], [])
+
+    def test_official_range_mismatch_with_identity_failure_is_high(self):
+        result = self.assess(settings=target(official_ranges="microsoft365"), monitored=dns(B),
+                             baselines=[baseline(B)],
+                             endpoints=[endpoint(B, tls="fail", reason="hostname_mismatch", status="unknown")],
+                             official={"networks": [ipaddress.ip_network("93.184.216.0/24")],
+                                       "source": "microsoft365", "fetched_at": NOW, "stale": False})
+        self.assertEqual(result["severity"], "high")
+
+    def test_unsynced_official_ranges_are_unknown_not_normal(self):
+        result = self.assess(settings=target(official_ranges="microsoft365"), official=None)
+        self.assertEqual(result["signals"]["dns"]["official_ranges"]["status"], "unknown")
+        self.assertEqual(result["severity"], "normal")
 
 
 if __name__ == "__main__":

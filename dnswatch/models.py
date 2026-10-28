@@ -37,11 +37,42 @@ class TargetInput(BaseModel):
     allow_private: bool = False
     enabled: bool = True
     content_similarity: float = Field(default=0.65, ge=0.1, le=1.0)
+    content_mode: str = "auto"
+    strict_assets: bool = True
+    text_similarity: float = Field(default=0.85, ge=0.5, le=1.0)
+    structure_similarity: float = Field(default=0.90, ge=0.5, le=1.0)
+    request_timeout: int = Field(default=10, ge=3, le=30)
+    ip_families: str = "auto"
+    official_ranges: str = ""
 
     @field_validator("domain")
     @classmethod
     def domain_valid(cls, value: str) -> str:
         return normalize_domain(value)
+
+    @field_validator("official_ranges")
+    @classmethod
+    def official_ranges_valid(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"", "microsoft365"}:
+            raise ValueError("官方地址段来源必须为空或 microsoft365")
+        return value
+
+    @field_validator("ip_families")
+    @classmethod
+    def ip_families_valid(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"auto", "ipv4", "ipv6"}:
+            raise ValueError("地址族必须为 auto、ipv4 或 ipv6")
+        return value
+
+    @field_validator("content_mode")
+    @classmethod
+    def content_mode_valid(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"auto", "html", "text", "redirect"}:
+            raise ValueError("内容检测模式必须为 auto、html、text 或 redirect")
+        return value
 
     @field_validator("https_path")
     @classmethod
@@ -122,3 +153,104 @@ class BaselineApproval(BaseModel):
     @classmethod
     def ip_valid(cls, value: str) -> str:
         return str(ipaddress.ip_address(value))
+
+
+class BaselineBatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    observation_ids: list[int] = Field(min_length=1, max_length=100)
+    expires_days: int = Field(default=90, ge=1, le=365)
+
+
+class LoginInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+
+
+class PasswordChange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: str = Field(min_length=10, max_length=256)
+
+
+class SmtpSettingsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool = False
+    host: str = Field(default="", max_length=255)
+    port: int = Field(default=25, ge=1, le=65535)
+    security: str = "starttls"
+    username: str = Field(default="", max_length=255)
+    sender: str = Field(default="", max_length=320)
+    recipients: list[str] = Field(default_factory=list, max_length=20)
+    template: str = "card"
+    min_severity: str = "low"
+
+    @field_validator("host")
+    @classmethod
+    def host_valid(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return ""
+        if any(ord(char) < 33 or char in "/\\?#@:" for char in value):
+            raise ValueError("SMTP 主机只能是主机名或 IP，不含协议和路径")
+        try:
+            value.encode("idna")
+        except UnicodeError as exc:
+            raise ValueError("SMTP 主机名格式不正确") from exc
+        return value
+
+    @field_validator("security")
+    @classmethod
+    def security_valid(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"none", "starttls", "ssl"}:
+            raise ValueError("SMTP 加密方式必须为 none、starttls 或 ssl")
+        return value
+
+    @field_validator("template")
+    @classmethod
+    def template_valid(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"classic", "card", "compact"}:
+            raise ValueError("邮件模板必须为 classic、card 或 compact")
+        return value
+
+    @field_validator("min_severity")
+    @classmethod
+    def severity_valid(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"low", "medium", "high", "fault"}:
+            raise ValueError("邮件最低等级必须为 low、medium、high 或 fault")
+        return value
+
+    @field_validator("sender")
+    @classmethod
+    def sender_valid(cls, value: str) -> str:
+        if not str(value or "").strip():
+            return ""
+        return _email_address(value, "发件人")
+
+    @field_validator("recipients")
+    @classmethod
+    def recipients_valid(cls, values: list[str]) -> list[str]:
+        result = sorted({_email_address(value, "收件人") for value in values if value.strip()})
+        return result
+
+    @model_validator(mode="after")
+    def smtp_valid(self) -> "SmtpSettingsInput":
+        if self.enabled and (not self.host or not self.sender or not self.recipients):
+            raise ValueError("启用邮件告警时必须填写 SMTP 主机、发件人和至少一个收件人")
+        return self
+
+
+def _email_address(value: str, label: str) -> str:
+    from email.utils import parseaddr
+
+    name, address = parseaddr(str(value or "").strip())
+    if not address or "@" not in address:
+        raise ValueError(f"{label}邮箱格式不正确")
+    if any(ord(char) < 33 for char in address) or any(ord(char) < 32 for char in name):
+        raise ValueError(f"{label}邮箱包含非法控制字符")
+    if name:
+        return f"{name} <{address}>"
+    return address

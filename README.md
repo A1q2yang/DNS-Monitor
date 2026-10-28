@@ -1,4 +1,4 @@
-# 守望 DNS / DNSWatch
+# DNS Monitor
 
 用于企业网络的轻量 DNS 安全监控应用。Python、FastAPI 与 SQLite，无微步或其他威胁情报 API，也不依赖前端 CDN。可监控指定递归 DNS，保存每次主动查询结果，并对返回的 IP 进行 TLS 和网页特征验证。
 
@@ -12,7 +12,13 @@ python3 -m venv .venv
 sh run.sh
 ```
 
-打开 <http://127.0.0.1:8765>。`run.sh` 启动两个独立进程：Web 管理服务与定时采集 Worker；按 Ctrl+C 停止。Web 不会因多进程启动而重复创建定时任务。
+打开 <http://127.0.0.1:8765>。首次启动前需要设置管理员初始密码，例如：
+
+```sh
+DNSWATCH_ADMIN_PASSWORD='请替换为至少10位的强密码' sh run.sh
+```
+
+`run.sh` 启动两个独立进程：Web 管理服务与定时采集 Worker；按 Ctrl+C 停止。Web 不会因多进程启动而重复创建定时任务。
 
 也可在两个终端分别运行：
 
@@ -90,12 +96,19 @@ DNS消息的 `wire_base64` 是 dnspython 对收到响应的标准序列化，可
 | 变量 | 默认 | 说明 |
 | --- | --- | --- |
 | `DNSWATCH_DB` | `data/dnswatch.db` | Web与Worker须使用同一个绝对路径 |
-| `DNSWATCH_TOKEN` | 空 | 管理API的Bearer令牌；页面右上角可填写，仅保存在当前浏览器会话 |
+| `DNSWATCH_TOKEN` | 空 | 可选的服务令牌；设置后可用于API自动化（Bearer），不替代页面登录 |
 | `DNSWATCH_ALLOWED_HOSTS` | `localhost,127.0.0.1,[::1]` | 允许的管理域名，逗号分隔，不含协议和端口 |
 | `DNSWATCH_TIMEOUT` | `5` | 单项网络操作超时秒数，限制1–30 |
 | `DNSWATCH_CONCURRENCY` | `8` | 单目标检查并发数，限制1–32 |
+| `DNSWATCH_ADMIN_USER` | `admin` | 首次初始化管理员用户名 |
+| `DNSWATCH_ADMIN_PASSWORD` | 空 | 首次初始化管理员密码（至少10位）；用户创建后不再读取 |
+| `DNSWATCH_SESSION_HOURS` | `12` | 登录会话有效期，1–168 小时 |
+| `DNSWATCH_COOKIE_SECURE` | `0` | 通过HTTPS反向代理访问时设为1，Cookie仅经HTTPS发送 |
+| `DNSWATCH_PUBLIC_URL` | `http://127.0.0.1:8765` | 邮件中的管理页面链接 |
+| `DNSWATCH_SMTP_PASSWORD` | 空 | SMTP认证密码；仅从环境变量读取，不写入数据库或API响应 |
+| `DNSWATCH_RANGE_MAX_AGE_HOURS` | `24` | 官方地址段超过该时长标记过期，Worker会定期刷新 |
 
-默认只绑定127.0.0.1。内网远程管理需在两个进程设置相同的环境变量，在Web进程设置访问令牌与管理域名，然后运行 `serve --host 0.0.0.0`；未设置令牌时程序拒绝对外监听。建议通过企业现有HTTPS反向代理访问，保留正确Host头。这里的令牌是一组共享管理凭据，没有多用户角色管理。
+默认只绑定127.0.0.1。远程管理应保持Web只监听回环地址，通过企业现有HTTPS反向代理访问，并设置 `DNSWATCH_ALLOWED_HOSTS`、`DNSWATCH_COOKIE_SECURE=1` 与 `DNSWATCH_PUBLIC_URL`。直接对外监听（如 `--host 0.0.0.0`）会被拒绝，除非同时启用安全Cookie；即使启用，也应通过HTTPS代理，否则登录Cookie不会发送。当前为单管理员账号模型，没有多用户角色管理；`DNSWATCH_TOKEN` 只是可选的API自动化令牌。
 
 网页探针默认拦截非公网IP。确需检测RFC1918/ULA内部站点时，可在单个目标显式允许私网；环回、链路本地、元数据、多播、未指定地址仍被拦截。企业HTTPS代理或私有CA可使用Python标准信任库配置（如`SSL_CERT_FILE`），不要关闭证书校验。
 
@@ -109,6 +122,18 @@ Worker 使用单所有者租约、心跳、任务去重和失租写入隔离。�
 ```
 
 如果Worker在线，命令只入队；否则自行执行队列后退出。
+
+## 登录、会话与邮件告警
+
+首次启动需要设置 `DNSWATCH_ADMIN_PASSWORD`（至少 10 位），管理员只会在用户表为空时创建；之后可通过右上角钥匙图标或「系统设置」修改密码。所有管理页面和 API 都要求登录，只有 `/login`、`/api/auth/login`、`/api/auth/session` 和只返回状态的 `/api/health` 是公开的。
+
+登录使用 scrypt 密码哈希、服务端随机会话和 HttpOnly / SameSite=Strict Cookie；写操作还要求 `X-CSRF-Token`，连续 5 次失败会按来源 IP 锁定 15 分钟。通过 HTTPS 反向代理时应设置 `DNSWATCH_COOKIE_SECURE=1`。`DNSWATCH_TOKEN` 是可选的 API 自动化服务令牌，不参与页面登录。
+
+邮件告警在「系统设置」配置内网 SMTP 主机、端口、加密方式、发件人、收件人、最低等级和模板。SMTP 密码只从 `DNSWATCH_SMTP_PASSWORD` 读取，不写入数据库；Web 与 Worker 两个进程必须设置同一个密码（测试邮件由 Web 发送，告警由 Worker 发送）。提供 `classic`（经典表格）、`card`（告警卡片）、`compact`（紧凑摘要）三套模板，按高危、中危、低危、可用性故障使用不同颜色；告警新建或等级升级时进入通知队列，由 Worker 发送，超过 24 小时的通知会跳过。修改设置后可发送测试邮件。
+
+## 官方地址段
+
+目标配置可选择 Microsoft 365 官方地址段。Worker 从固定的 Microsoft 365 官方端点读取 CIDR 并缓存，也可在「系统设置」手动同步；不接受自定义 URL。启用后，解析 IP 不在官方地址段内会作为疑似污染证据（中危；同一 IP 同时有 TLS 身份异常时为高危），未同步时只标记未知，不冒充通过。地址段数据超过 `DNSWATCH_RANGE_MAX_AGE_HOURS` 会标记过期。
 
 ## 验证
 

@@ -11,7 +11,8 @@ from dnswatch.web import create_app
 
 @pytest.fixture
 def settings(tmp_path):
-    return Settings(db_path=tmp_path / "test.db", allowed_hosts=("testserver", "localhost", "127.0.0.1"), timeout=1)
+    return Settings(db_path=tmp_path / "test.db", allowed_hosts=("testserver", "localhost", "127.0.0.1"),
+                    timeout=1, admin_username="admin", admin_password="test-password-123")
 
 
 @pytest.fixture
@@ -24,6 +25,10 @@ def db(settings):
 @pytest.fixture
 def client(settings):
     with TestClient(create_app(settings)) as client:
+        login = client.post("/api/auth/login", json={"username": settings.admin_username,
+                                                     "password": settings.admin_password})
+        assert login.status_code == 200, login.text
+        client.headers["X-CSRF-Token"] = login.json()["csrf"]
         yield client
 
 

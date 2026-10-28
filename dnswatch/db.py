@@ -25,13 +25,47 @@ def dump(value) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def summarize_result(result: dict | None) -> dict:
+    """Compact detection summary for list pages; full evidence stays in the observation."""
+    result = result or {}
+    signals = result.get("signals") or {}
+    per_ip = result.get("per_ip") or {}
+    tls = signals.get("tls") or {}
+    content = signals.get("content") or {}
+    dns = signals.get("dns") or {}
+    official = dns.get("official_ranges") or {}
+    skipped = tls.get("skipped_ips") or content.get("skipped_ips") or []
+    similarities = [row.get("content_similarity") for row in per_ip.values()
+                    if isinstance(row, dict) and row.get("content_similarity") is not None]
+    structures = [row.get("structure_similarity") for row in per_ip.values()
+                  if isinstance(row, dict) and row.get("structure_similarity") is not None]
+    return {
+        "signals": {key: {"status": (signals.get(key) or {}).get("status", "unknown")}
+                    for key in ("dns", "tls", "content")},
+        "official": {"status": official.get("status", "not_configured"),
+                     "source": official.get("source", ""),
+                     "outside_count": len(official.get("outside_ips") or []),
+                     "stale": bool(official.get("stale"))},
+        "skipped_count": len(skipped),
+        "candidate_count": len(result.get("candidate_ips") or []),
+        "baseline_eligible": bool(result.get("baseline_eligible")),
+        "content_similarity": max(similarities) if similarities else None,
+        "structure_similarity": max(structures) if structures else None,
+    }
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS targets (
  id INTEGER PRIMARY KEY, domain TEXT NOT NULL, interval_seconds INTEGER NOT NULL,
  https_path TEXT NOT NULL, expected_title TEXT NOT NULL DEFAULT '',
  expected_text TEXT NOT NULL DEFAULT '', allowed_redirect_hosts TEXT NOT NULL DEFAULT '[]',
  allow_private INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1,
- content_similarity REAL NOT NULL DEFAULT 0.65, created_at TEXT NOT NULL,
+ content_similarity REAL NOT NULL DEFAULT 0.65, content_mode TEXT NOT NULL DEFAULT 'auto',
+ strict_assets INTEGER NOT NULL DEFAULT 1, text_similarity REAL NOT NULL DEFAULT 0.85,
+ structure_similarity REAL NOT NULL DEFAULT 0.90, request_timeout INTEGER NOT NULL DEFAULT 10,
+ ip_families TEXT NOT NULL DEFAULT 'auto',
+ official_ranges TEXT NOT NULL DEFAULT '',
+ created_at TEXT NOT NULL,
  last_scan_at TEXT, next_scan_at TEXT, archived INTEGER NOT NULL DEFAULT 0,
  revision INTEGER NOT NULL DEFAULT 0
 );
@@ -87,6 +121,41 @@ CREATE TABLE IF NOT EXISTS worker_lease (
 CREATE TABLE IF NOT EXISTS audit_log (
  id INTEGER PRIMARY KEY, action TEXT NOT NULL, details TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS users (
+ id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+ role TEXT NOT NULL DEFAULT 'admin', created_at TEXT NOT NULL, last_login_at TEXT
+);
+CREATE TABLE IF NOT EXISTS sessions (
+ token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+ csrf TEXT NOT NULL, created_at TEXT NOT NULL, last_seen_at TEXT NOT NULL,
+ expires_at TEXT NOT NULL, user_agent TEXT NOT NULL DEFAULT '', ip TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS session_expiry ON sessions(expires_at);
+CREATE TABLE IF NOT EXISTS login_attempts (
+ id INTEGER PRIMARY KEY, username TEXT NOT NULL, ip TEXT NOT NULL,
+ success INTEGER NOT NULL, created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS login_attempt_time ON login_attempts(created_at);
+CREATE TABLE IF NOT EXISTS smtp_settings (
+ id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
+ host TEXT NOT NULL DEFAULT '', port INTEGER NOT NULL DEFAULT 25,
+ security TEXT NOT NULL DEFAULT 'starttls', username TEXT NOT NULL DEFAULT '',
+ sender TEXT NOT NULL DEFAULT '', recipients TEXT NOT NULL DEFAULT '[]',
+ template TEXT NOT NULL DEFAULT 'card', min_severity TEXT NOT NULL DEFAULT 'low',
+ updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS notifications (
+ id INTEGER PRIMARY KEY, alert_id INTEGER NOT NULL REFERENCES alerts(id),
+ event TEXT NOT NULL, severity TEXT NOT NULL, payload TEXT NOT NULL,
+ status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+ last_error TEXT, created_at TEXT NOT NULL, sent_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS notification_event ON notifications(alert_id,event,severity);
+CREATE INDEX IF NOT EXISTS notification_pending ON notifications(status,created_at);
+CREATE TABLE IF NOT EXISTS official_ranges (
+ source TEXT PRIMARY KEY, cidrs TEXT NOT NULL, fetched_at TEXT NOT NULL,
+ version TEXT NOT NULL DEFAULT ''
+);
 PRAGMA user_version=1;
 """
 
@@ -115,10 +184,83 @@ class Database:
             if version > 1:
                 raise RuntimeError("数据库版本高于此程序版本，请升级程序")
             conn.executescript(SCHEMA)
-            # Development databases created before revision fencing are upgraded.
-            for table in ("targets", "resolvers"):
-                if "revision" not in {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}:
-                    conn.execute(f"ALTER TABLE {table} ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+            # Development databases created before newer detection settings are upgraded.
+            target_columns = {
+                "revision": "INTEGER NOT NULL DEFAULT 0",
+                "content_mode": "TEXT NOT NULL DEFAULT 'auto'",
+                "strict_assets": "INTEGER NOT NULL DEFAULT 1",
+                "text_similarity": "REAL NOT NULL DEFAULT 0.85",
+                "structure_similarity": "REAL NOT NULL DEFAULT 0.90",
+                "request_timeout": "INTEGER NOT NULL DEFAULT 10",
+                "ip_families": "TEXT NOT NULL DEFAULT 'auto'",
+                "official_ranges": "TEXT NOT NULL DEFAULT ''",
+            }
+            for column, definition in target_columns.items():
+                if column not in {row[1] for row in conn.execute("PRAGMA table_info(targets)")}:
+                    conn.execute(f"ALTER TABLE targets ADD COLUMN {column} {definition}")
+            if "revision" not in {row[1] for row in conn.execute("PRAGMA table_info(resolvers)")}:
+                conn.execute("ALTER TABLE resolvers ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+
+    def user_count(self) -> int:
+        with self.connect() as conn:
+            return conn.execute("SELECT count(*) FROM users").fetchone()[0]
+
+    def bootstrap_admin(self, username: str, password_hash: str):
+        with self.connect() as conn:
+            if conn.execute("SELECT count(*) FROM users").fetchone()[0]:
+                return
+            conn.execute("INSERT INTO users(username,password_hash,role,created_at) VALUES(?,?,'admin',?)",
+                         (username, password_hash, now_utc()))
+            self.audit(conn, "user.bootstrap", {"username": username})
+
+    def find_user(self, username: str) -> dict | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+            return dict(row) if row else None
+
+    def update_password(self, user_id: int, password_hash: str):
+        with self.connect() as conn:
+            conn.execute("UPDATE users SET password_hash=? WHERE id=?", (password_hash, user_id))
+            self.audit(conn, "user.password", {"id": user_id})
+
+    def create_session(self, user_id: int, token_hash: str, csrf: str, expires_at: str,
+                       user_agent: str = "", ip: str = ""):
+        stamp = now_utc()
+        with self.connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE expires_at<=?", (stamp,))
+            conn.execute("INSERT INTO sessions(token_hash,user_id,csrf,created_at,last_seen_at,expires_at,user_agent,ip) VALUES(?,?,?,?,?,?,?,?)",
+                         (token_hash, user_id, csrf, stamp, stamp, expires_at, user_agent[:300], ip[:64]))
+            conn.execute("UPDATE users SET last_login_at=? WHERE id=?", (stamp, user_id))
+
+    def session_user(self, token_hash: str) -> dict | None:
+        stamp = now_utc()
+        with self.connect() as conn:
+            row = conn.execute("SELECT s.token_hash,s.csrf,s.expires_at,s.user_id,u.username,u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?",
+                               (token_hash, stamp)).fetchone()
+            if not row:
+                conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+                return None
+            conn.execute("UPDATE sessions SET last_seen_at=? WHERE token_hash=?", (stamp, token_hash))
+            return dict(row)
+
+    def delete_session(self, token_hash: str):
+        with self.connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
+
+    def delete_other_sessions(self, user_id: int, keep_token_hash: str):
+        with self.connect() as conn:
+            conn.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", (user_id, keep_token_hash))
+
+    def record_login_attempt(self, username: str, ip: str, success: bool):
+        with self.connect() as conn:
+            conn.execute("INSERT INTO login_attempts(username,ip,success,created_at) VALUES(?,?,?,?)",
+                         (username[:64], ip[:64], 1 if success else 0, now_utc()))
+            conn.execute("DELETE FROM login_attempts WHERE created_at<?", (after(-86400 * 7),))
+
+    def recent_failures(self, username: str, ip: str, window_seconds: int = 900) -> int:
+        with self.connect() as conn:
+            return conn.execute("SELECT count(*) FROM login_attempts WHERE (username=? OR ip=?) AND success=0 AND created_at>?",
+                                (username[:64], ip[:64], after(-window_seconds))).fetchone()[0]
 
     @staticmethod
     def decode(row):
@@ -128,7 +270,7 @@ class Database:
         for key in ("allowed_redirect_hosts", "ips", "reasons", "dns", "references_json", "endpoints", "result", "content"):
             if key in item:
                 item["references" if key == "references_json" else key] = json.loads(item.pop(key))
-        for key in ("enabled", "allow_private", "archived", "revoked"):
+        for key in ("enabled", "allow_private", "archived", "revoked", "strict_assets"):
             if key in item:
                 item[key] = bool(item[key])
         return item
@@ -338,10 +480,10 @@ class Database:
             cursor = conn.execute("INSERT INTO observations(target_id,resolver_id,domain,resolver_name,checked_at,status,severity,category,ips,reasons,dns,references_json,endpoints,result) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", values)
             observation_id = cursor.lastrowid
             conn.execute("UPDATE targets SET last_scan_at=? WHERE id=?", (stamp, target["id"]))
-            self._update_alert(conn, target, resolver, result, observation_id, stamp, confirmations)
+            self._update_alert(conn, target, resolver, result, dns, observation_id, stamp, confirmations)
         return self.observation(observation_id)
 
-    def _update_alert(self, conn, target, resolver, result, observation_id, stamp, confirmations):
+    def _update_alert(self, conn, target, resolver, result, dns, observation_id, stamp, confirmations):
         target_id, resolver_id, severity = target["id"], resolver["id"], result["severity"]
         existing = conn.execute("SELECT * FROM alerts WHERE target_id=? AND resolver_id=? AND status!='resolved'", (target_id, resolver_id)).fetchone()
         if severity == "normal":
@@ -382,9 +524,21 @@ class Database:
             conn.execute("UPDATE alerts SET severity=?,status=?,reasons=?,last_seen=?,occurrences=occurrences+1,observation_id=? WHERE id=?", (event_severity, status, event_reasons, stamp, event_observation, existing["id"]))
             if higher:
                 self.audit(conn, "alert.escalated", {"id": existing["id"], "severity": severity})
+                self.enqueue_notification(conn, existing["id"], "escalated", severity, {
+                    "alert_id": existing["id"], "target_id": target["id"], "domain": target["domain"],
+                    "resolver": resolver["name"], "severity": severity, "category": result["category"],
+                    "reasons": result["reasons"], "ips": dns.get("ips", []), "first_seen": existing["first_seen"],
+                    "last_seen": stamp, "occurrences": count, "observation_id": observation_id,
+                })
         else:
             cursor = conn.execute("INSERT INTO alerts(target_id,resolver_id,domain,resolver_name,severity,status,reasons,first_seen,last_seen,occurrences,observation_id) VALUES(?,?,?,?,?,'open',?,?,?,?,?)", (target_id, resolver_id, target["domain"], resolver["name"], severity, dump(result["reasons"]), stamp, stamp, count, observation_id))
             self.audit(conn, "alert.opened", {"id": cursor.lastrowid, "severity": severity})
+            self.enqueue_notification(conn, cursor.lastrowid, "opened", severity, {
+                "alert_id": cursor.lastrowid, "target_id": target["id"], "domain": target["domain"],
+                "resolver": resolver["name"], "severity": severity, "category": result["category"],
+                "reasons": result["reasons"], "ips": dns.get("ips", []), "first_seen": stamp,
+                "last_seen": stamp, "occurrences": count, "observation_id": observation_id,
+            })
 
     def observation(self, identifier: int) -> dict | None:
         with self.connect() as conn:
@@ -400,17 +554,65 @@ class Database:
             args.append(severity)
         clause = " WHERE " + " AND ".join(where) if where else ""
         with self.connect() as conn:
-            return [self.decode(row) for row in conn.execute("SELECT id,target_id,domain,resolver_id,resolver_name,checked_at,status,severity,category,ips,reasons FROM observations" + clause + " ORDER BY id DESC LIMIT ? OFFSET ?", [*args, limit, offset])]
+            rows = conn.execute("SELECT id,target_id,domain,resolver_id,resolver_name,checked_at,status,severity,category,ips,reasons,result FROM observations" + clause + " ORDER BY id DESC LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
+        items = []
+        for row in rows:
+            item = self.decode(row)
+            summary = summarize_result(item.pop("result", None))
+            item.update(summary)
+            items.append(item)
+        return items
+
+    def recent_fingerprints(self, target_id: int, resolver_id: int, limit: int = 5, max_items: int = 12) -> list[dict]:
+        """Content fingerprints from recent observations, used as a drift baseline.
+
+        These records are evidence only and never establish IP trust.
+        """
+        with self.connect() as conn:
+            rows = conn.execute("SELECT endpoints FROM observations WHERE target_id=? AND resolver_id=? ORDER BY id DESC LIMIT ?",
+                                (target_id, resolver_id, limit)).fetchall()
+        items, seen = [], set()
+        for row in rows:
+            for endpoint in json.loads(row["endpoints"] or "[]"):
+                content = endpoint.get("content") or {}
+                fingerprint = content.get("fingerprint")
+                if not isinstance(fingerprint, dict):
+                    continue
+                html = fingerprint.get("html") or {}
+                text = fingerprint.get("text") or {}
+                key = (fingerprint.get("kind"), text.get("simhash"), html.get("skeleton_sha"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                items.append({"fingerprint": fingerprint, "text": content.get("text", ""), "title": content.get("title", "")})
+                if len(items) >= max_items:
+                    return items
+        return items
 
     def alerts(self, status=None, severity=None, limit=100) -> list[dict]:
         where, args = [], []
-        for column, value in (("status", status), ("severity", severity)):
+        for column, value in (("a.status", status), ("a.severity", severity)):
             if value:
                 where.append(f"{column}=?")
                 args.append(value)
         clause = " WHERE " + " AND ".join(where) if where else ""
+        query = ("SELECT a.*, s.signature AS streak_signature, s.count AS streak_count, "
+                 "(SELECT n.status FROM notifications n WHERE n.alert_id=a.id ORDER BY n.id DESC LIMIT 1) AS notification_status, "
+                 "(SELECT n.attempts FROM notifications n WHERE n.alert_id=a.id ORDER BY n.id DESC LIMIT 1) AS notification_attempts, "
+                 "(SELECT n.last_error FROM notifications n WHERE n.alert_id=a.id ORDER BY n.id DESC LIMIT 1) AS notification_error, "
+                 "o.result AS observation_result FROM alerts a "
+                 "LEFT JOIN streaks s ON s.target_id=a.target_id AND s.resolver_id=a.resolver_id "
+                 "LEFT JOIN observations o ON o.id=a.observation_id" + clause +
+                 " ORDER BY a.last_seen DESC,a.id DESC LIMIT ?")
         with self.connect() as conn:
-            return [self.decode(row) for row in conn.execute("SELECT * FROM alerts" + clause + " ORDER BY last_seen DESC,id DESC LIMIT ?", [*args, limit])]
+            rows = conn.execute(query, [*args, limit]).fetchall()
+        items = []
+        for row in rows:
+            item = self.decode(row)
+            observation_result = item.pop("observation_result", None)
+            item.update(summarize_result(json.loads(observation_result) if observation_result else None))
+            items.append(item)
+        return items
 
     def acknowledge(self, identifier: int) -> dict | None:
         with self.connect() as conn:
@@ -421,6 +623,170 @@ class Database:
                 conn.execute("UPDATE alerts SET status='acknowledged' WHERE id=?", (identifier,))
                 self.audit(conn, "alert.acknowledged", {"id": identifier})
             return self.decode(conn.execute("SELECT * FROM alerts WHERE id=?", (identifier,)).fetchone())
+
+    def smtp_settings(self) -> dict:
+        defaults = {"enabled": False, "host": "", "port": 25, "security": "starttls", "username": "",
+                    "sender": "", "recipients": [], "template": "card", "min_severity": "low", "updated_at": None}
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM smtp_settings WHERE id=1").fetchone()
+        if not row:
+            return defaults
+        item = dict(row)
+        item["enabled"] = bool(item["enabled"])
+        item["recipients"] = json.loads(item["recipients"] or "[]")
+        return item
+
+    def update_smtp_settings(self, data: dict):
+        values = {**data, "recipients": dump(data.get("recipients", [])), "updated_at": now_utc()}
+        with self.connect() as conn:
+            conn.execute("INSERT INTO smtp_settings(id,enabled,host,port,security,username,sender,recipients,template,min_severity,updated_at) VALUES(1,?,?,?,?,?,?,?,?,?,?) "
+                         "ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled,host=excluded.host,port=excluded.port,security=excluded.security,username=excluded.username,sender=excluded.sender,recipients=excluded.recipients,template=excluded.template,min_severity=excluded.min_severity,updated_at=excluded.updated_at",
+                         (1 if values["enabled"] else 0, values["host"], values["port"], values["security"],
+                          values["username"], values["sender"], values["recipients"], values["template"],
+                          values["min_severity"], values["updated_at"]))
+            self.audit(conn, "smtp.update", {"enabled": values["enabled"], "host": values["host"], "template": values["template"]})
+        return self.smtp_settings()
+
+    def enqueue_notification(self, conn, alert_id: int, event: str, severity: str, payload: dict):
+        conn.execute("INSERT OR IGNORE INTO notifications(alert_id,event,severity,payload,created_at) VALUES(?,?,?,?,?)",
+                     (alert_id, event, severity, dump(payload), now_utc()))
+
+    def pending_notifications(self, limit: int = 10) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT * FROM notifications WHERE status IN ('pending','failed') AND attempts<5 ORDER BY id LIMIT ?", (limit,)).fetchall()
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item["payload"])
+            items.append(item)
+        return items
+
+    def mark_notification(self, identifier: int, status: str, error: str | None = None):
+        with self.connect() as conn:
+            if status == "sent":
+                conn.execute("UPDATE notifications SET status='sent',attempts=attempts+1,last_error=NULL,sent_at=? WHERE id=?",
+                             (now_utc(), identifier))
+            elif status == "skipped":
+                conn.execute("UPDATE notifications SET status='skipped',last_error=? WHERE id=?",
+                             ((error or "")[:1000], identifier))
+            else:
+                conn.execute("UPDATE notifications SET status='failed',attempts=attempts+1,last_error=? WHERE id=?",
+                             ((error or "")[:1000], identifier))
+
+    def official_ranges(self, source: str) -> dict | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM official_ranges WHERE source=?", (source,)).fetchone()
+        if not row:
+            return None
+        item = dict(row)
+        item["cidrs"] = json.loads(item["cidrs"] or "[]")
+        return item
+
+    def save_official_ranges(self, source: str, cidrs: list[str], version: str = ""):
+        with self.connect() as conn:
+            conn.execute("INSERT INTO official_ranges(source,cidrs,fetched_at,version) VALUES(?,?,?,?) "
+                         "ON CONFLICT(source) DO UPDATE SET cidrs=excluded.cidrs,fetched_at=excluded.fetched_at,version=excluded.version",
+                         (source, dump(cidrs), now_utc(), version[:200]))
+            self.audit(conn, "ranges.refresh", {"source": source, "count": len(cidrs)})
+
+    def baseline_candidates(self, limit: int = 100) -> list[dict]:
+        """Verified candidate IPs from recent observations that are not trusted yet."""
+        with self.connect() as conn:
+            rows = conn.execute("SELECT id,target_id,resolver_id,domain,resolver_name,checked_at,severity,result "
+                                "FROM observations ORDER BY id DESC LIMIT 300").fetchall()
+            trusted = {(row["target_id"], row["resolver_id"], row["ip"])
+                       for row in conn.execute("SELECT target_id,resolver_id,ip FROM baselines WHERE revoked=0")}
+        items, seen = [], set()
+        for row in rows:
+            result = json.loads(row["result"] or "{}")
+            summary = summarize_result(result)
+            for ip in result.get("candidate_ips") or []:
+                key = (row["target_id"], row["resolver_id"], ip)
+                if key in trusted or key in seen:
+                    continue
+                seen.add(key)
+                items.append({"observation_id": row["id"], "target_id": row["target_id"],
+                              "resolver_id": row["resolver_id"], "domain": row["domain"],
+                              "resolver_name": row["resolver_name"], "ip": ip, "checked_at": row["checked_at"],
+                              "severity": row["severity"], "source": "reference_verified",
+                              "official": summary["official"], "skipped_count": summary["skipped_count"],
+                              "reasons": (result.get("reasons") or [])[:3]})
+                if len(items) >= limit:
+                    return items
+        return items
+
+    def resolver_health(self, hours: int = 24) -> dict[int, dict]:
+        cutoff = after(-hours * 3600)
+        stats: dict[int, dict] = {}
+
+        def record(identifier, status, latency, checked_at):
+            if identifier is None:
+                return
+            identifier = int(identifier)
+            item = stats.setdefault(identifier, {"queries": 0, "ok": 0, "failed": 0,
+                                                "latencies": [], "last_checked_at": None})
+            item["queries"] += 1
+            if status == "ok":
+                item["ok"] += 1
+            else:
+                item["failed"] += 1
+            if isinstance(latency, (int, float)):
+                item["latencies"].append(float(latency))
+            if checked_at and (not item["last_checked_at"] or checked_at > item["last_checked_at"]):
+                item["last_checked_at"] = checked_at
+
+        with self.connect() as conn:
+            for row in conn.execute("SELECT resolver_id,dns,checked_at FROM observations WHERE checked_at>=?", (cutoff,)):
+                dns = json.loads(row["dns"] or "{}")
+                record(row["resolver_id"], dns.get("status"), dns.get("latency_ms"), row["checked_at"])
+            for row in conn.execute("SELECT references_json,checked_at FROM observations WHERE checked_at>=?", (cutoff,)):
+                for reference in json.loads(row["references_json"] or "[]"):
+                    record(reference.get("resolver_id"), reference.get("status"),
+                           reference.get("latency_ms"), reference.get("checked_at") or row["checked_at"])
+        for item in stats.values():
+            latencies = item.pop("latencies")
+            item["avg_latency_ms"] = round(sum(latencies) / len(latencies), 1) if latencies else None
+        return stats
+
+    def signal_coverage(self, hours: int = 24) -> dict:
+        cutoff = after(-hours * 3600)
+        coverage = {"observations": 0, "dns": {}, "tls": {}, "content": {},
+                    "official": {}, "skipped_total": 0}
+        with self.connect() as conn:
+            rows = conn.execute("SELECT result FROM observations WHERE checked_at>=? LIMIT 5000", (cutoff,)).fetchall()
+        for row in rows:
+            summary = summarize_result(json.loads(row["result"] or "{}"))
+            coverage["observations"] += 1
+            coverage["skipped_total"] += summary["skipped_count"]
+            for key in ("dns", "tls", "content"):
+                status = summary["signals"][key]["status"]
+                coverage[key][status] = coverage[key].get(status, 0) + 1
+            official = summary["official"]["status"]
+            coverage["official"][official] = coverage["official"].get(official, 0) + 1
+        return coverage
+
+    def signal_trends(self, hours: int = 24) -> list[dict]:
+        cutoff = after(-hours * 3600)
+        buckets: dict[str, dict] = {}
+        with self.connect() as conn:
+            rows = conn.execute("SELECT checked_at,result FROM observations WHERE checked_at>=? ORDER BY checked_at", (cutoff,)).fetchall()
+        for row in rows:
+            summary = summarize_result(json.loads(row["result"] or "{}"))
+            hour = str(row["checked_at"])[:13]
+            item = buckets.setdefault(hour, {"hour": hour, "dns_fail": 0, "tls_fail": 0,
+                                             "content_fail": 0, "official_fail": 0, "skipped": 0})
+            item["dns_fail"] += summary["signals"]["dns"]["status"] == "fail"
+            item["tls_fail"] += summary["signals"]["tls"]["status"] == "fail"
+            item["content_fail"] += summary["signals"]["content"]["status"] == "fail"
+            item["official_fail"] += summary["official"]["status"] == "fail"
+            item["skipped"] += summary["skipped_count"]
+        return [buckets[key] for key in sorted(buckets)]
+
+    def notifications_history(self, limit: int = 50) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT n.*, a.domain, a.resolver_name FROM notifications n "
+                                "LEFT JOIN alerts a ON a.id=n.alert_id ORDER BY n.id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(row) for row in rows]
 
     def dashboard(self) -> dict:
         cutoff = after(-86400)
@@ -436,7 +802,10 @@ class Database:
                 "last_scan_at": conn.execute("SELECT max(checked_at) FROM observations").fetchone()[0],
             }
             rows = conn.execute("SELECT substr(checked_at,1,13) AS hour,count(*) AS count,sum(CASE WHEN severity IN ('low','medium','high','fault') THEN 1 ELSE 0 END) AS anomalies FROM observations WHERE checked_at>=? GROUP BY hour ORDER BY hour", (cutoff,)).fetchall()
-        return {"summary": summary, "activity": [dict(row) for row in rows], "recent_observations": self.observations(limit=8), "alerts": self.alerts(status="open", limit=6), "worker": self.worker_status(), "learning_days": 30}
+            notifications_pending = conn.execute("SELECT count(*) FROM notifications WHERE status IN ('pending','failed') AND attempts<5").fetchone()[0]
+        return {"summary": summary, "activity": [dict(row) for row in rows], "recent_observations": self.observations(limit=8), "alerts": self.alerts(status="open", limit=6), "worker": self.worker_status(), "learning_days": 30,
+                "signal_coverage": self.signal_coverage(), "signal_trends": self.signal_trends(),
+                "notifications_pending": notifications_pending}
 
     def backup(self, destination: str | Path):
         destination = Path(destination)

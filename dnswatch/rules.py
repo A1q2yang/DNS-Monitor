@@ -88,14 +88,66 @@ def _tls_kind(tls):
     return "unknown"
 
 
-def _page_assessment(target, page, trusted):
-    """Return (status, reasons, dangerous_redirect, fetch_succeeded)."""
+SECURITY_HEADERS = ("strict-transport-security", "x-content-type-options", "x-frame-options",
+                    "referrer-policy", "permissions-policy", "content-security-policy")
+ASSET_FEATURES = (("form_hosts", "表单"), ("script_hosts", "脚本"), ("link_hosts", "链接资源"), ("img_hosts", "图片资源"))
+
+
+def _text_shingles(value):
+    value = _normal(value)[:12000]
+    return {value[index:index + 4] for index in range(max(0, len(value) - 3))}
+
+
+def _text_similarity(left, right):
+    if len(_normal(left)) < 100 or len(_normal(right)) < 100:
+        return None
+    a, b = _text_shingles(left), _text_shingles(right)
+    if not a or not b:
+        return None
+    return len(a & b) / len(a | b)
+
+
+def _tag_similarity(left, right):
+    def grams(tags):
+        return {tuple(tags[index:index + 3]) for index in range(max(0, len(tags) - 2))}
+
+    a, b = grams(left or []), grams(right or [])
+    if not a or not b:
+        return None
+    return len(a & b) / len(a | b)
+
+
+def _fingerprint_refs(trusted, history):
+    refs = []
+    for row in trusted or []:
+        content = row.get("content") or {}
+        fingerprint = content.get("fingerprint")
+        if isinstance(fingerprint, dict):
+            refs.append({"fingerprint": fingerprint, "text": content.get("text", ""), "title": content.get("title", "")})
+    for item in history or []:
+        if not isinstance(item, dict):
+            continue
+        fingerprint = item.get("fingerprint")
+        if isinstance(fingerprint, dict):
+            refs.append({"fingerprint": fingerprint, "text": item.get("text", ""), "title": item.get("title", "")})
+    return refs
+
+
+def _legacy_page_assessment(target, page, trusted):
+    """Feature comparison for records created before response fingerprints existed."""
     if page.get("status") != "pass":
         reason = _normal(str(page.get("reason_code", "")) + " " + str(page.get("reason", "")))
         explicit = any(word in reason for word in ("mismatch", "disallowed", "unapproved_redirect", "unsafe_redirect", "unexpected", "不匹配", "异常跳转"))
         if page.get("status") == "fail" and explicit:
             return "fail", [f"网页特征校验失败：{page.get('reason', '')}"], "redirect" in reason, False
         return "unknown", [], False, False
+
+    mode = str(target.get("content_mode") or "auto").lower()
+    kind = page.get("kind")
+    if mode == "redirect":
+        return "unknown", [], False, False
+    if mode in {"html", "text"} and kind in {"html", "text"} and kind != mode:
+        return "fail", [f"响应类型为 {kind}，与配置的 {mode} 检测模式不符"], False, True
 
     reasons = []
     checked = False
@@ -114,8 +166,6 @@ def _page_assessment(target, page, trusted):
 
     allowed = {_host(host) for host in target.get("allowed_redirect_hosts", []) if _host(host)}
     if allowed:
-        # A permitted destination constrains navigation; it does not establish
-        # that the document itself matches the trusted business content.
         if origin:
             allowed.add(origin)
         hosts = {_host(host) for host in page.get("redirect_hosts", []) if _host(host)}
@@ -128,9 +178,6 @@ def _page_assessment(target, page, trusted):
             reasons.append("页面跳转到未允许的域名：" + ", ".join(outside))
 
     samples = [row.get("content") for row in trusted if isinstance(row.get("content"), dict) and row["content"]]
-    # New external form/script destinations remain relevant even if configured
-    # title/text features match. An absent feature key means it was not learned;
-    # an explicit empty list records that no such external resource was present.
     for key, label in (("form_hosts", "表单"), ("script_hosts", "脚本")):
         recorded = [sample for sample in samples if key in sample and isinstance(sample[key], list)]
         if not recorded:
@@ -141,8 +188,6 @@ def _page_assessment(target, page, trusted):
         if additions:
             reasons.append(f"页面新增可信基线之外的外部{label}域名：" + ", ".join(sorted(additions)))
 
-    # Explicit business features take precedence over normal text publication
-    # drift, while the external destination check above is always applied.
     if not checked:
         if samples:
             try:
@@ -155,7 +200,6 @@ def _page_assessment(target, page, trusted):
                 sample_text = _normal(sample.get("text"))
                 sample_title = _normal(sample.get("title"))
                 if sample_text and not sample.get("truncated") and not page.get("truncated"):
-                    # A fixed cap keeps adversarial/dynamic documents cheap to compare.
                     text = _normal(page.get("text"))[:12000]
                     tests.append(SequenceMatcher(None, sample_text[:12000], text, autojunk=True).ratio() >= threshold)
                 elif sample_title:
@@ -175,8 +219,162 @@ def _page_assessment(target, page, trusted):
     return ("fail" if reasons else "pass" if checked else "unknown"), reasons, dangerous_redirect, True
 
 
+def _enhanced_page_assessment(target, page, fingerprint, refs):
+    """Compare bounded response fingerprints against trusted and recent samples.
+
+    Drift is a content mismatch (usually low) while a new external form or a
+    strict-mode script host is escalated separately by the caller.
+    """
+    if page.get("status") != "pass":
+        reason = _normal(str(page.get("reason_code", "")) + " " + str(page.get("reason", "")))
+        explicit = any(word in reason for word in ("mismatch", "disallowed", "unapproved_redirect", "unsafe_redirect", "unexpected", "不匹配", "异常跳转"))
+        if page.get("status") == "fail" and explicit:
+            return "fail", [f"网页特征校验失败：{page.get('reason', '')}"], "redirect" in reason, False, {}
+        return "unknown", [], False, False, {}
+
+    mode = str(target.get("content_mode") or "auto").lower()
+    if mode == "redirect":
+        return "unknown", [], False, False, {}
+
+    reasons = []
+    checked = False
+    dangerous_redirect = False
+    escalate = False
+    origin = _host(target.get("domain") or target.get("hostname") or target.get("name"))
+    expected_title = _normal(target.get("expected_title"))
+    expected_text = _normal(target.get("expected_text"))
+    if expected_title:
+        checked = True
+        if expected_title not in _normal(page.get("title")):
+            reasons.append("页面标题不符合已配置特征")
+    if expected_text:
+        checked = True
+        if expected_text not in _normal(page.get("text")):
+            reasons.append("页面缺少已配置的关键内容")
+
+    allowed = {_host(host) for host in target.get("allowed_redirect_hosts", []) if _host(host)}
+    if allowed:
+        if origin:
+            allowed.add(origin)
+        hosts = {_host(host) for host in page.get("redirect_hosts", []) if _host(host)}
+        final_host = _host(page.get("final_url"))
+        if final_host:
+            hosts.add(final_host)
+        outside = sorted(host for host in hosts if not _allowed(host, allowed))
+        if outside:
+            dangerous_redirect = True
+            reasons.append("页面跳转到未允许的域名：" + ", ".join(outside))
+
+    current_kind = fingerprint.get("kind")
+    reference_kinds = {ref["fingerprint"].get("kind") for ref in refs if ref["fingerprint"].get("kind")}
+    if mode in {"html", "text"} and current_kind in {"html", "text"} and current_kind != mode:
+        checked = True
+        reasons.append(f"响应类型为 {current_kind}，与配置的 {mode} 检测模式不符")
+    elif current_kind in {"html", "text"} and reference_kinds and reference_kinds <= {"html", "text"} and current_kind not in reference_kinds:
+        checked = True
+        reasons.append(f"响应类型从 {'/'.join(sorted(reference_kinds))} 变为 {current_kind}")
+
+    best_text, best_structure, best_ratio = None, None, None
+    if len(_normal(page.get("text"))) >= 100:
+        for ref in refs:
+            similarity = _text_similarity(page.get("text"), ref.get("text"))
+            if similarity is not None and (best_text is None or similarity > best_text):
+                best_text = similarity
+    text_threshold = float(target.get("text_similarity", 0.85))
+    if best_text is not None:
+        checked = True
+        if best_text < 0.65:
+            reasons.append(f"页面正文与可信/历史样本明显不一致（相似度 {best_text:.2f}）")
+        elif best_text < text_threshold:
+            reasons.append(f"页面正文相似度低于阈值（{best_text:.2f} < {text_threshold:.2f}）")
+
+    current_html = fingerprint.get("html") or {}
+    current_tags = current_html.get("dom_tags") or []
+    current_elements = current_html.get("elements") or len(current_tags)
+    if len(current_tags) >= 10:
+        for ref in refs:
+            ref_html = ref["fingerprint"].get("html") or {}
+            ref_tags = ref_html.get("dom_tags") or []
+            similarity = _tag_similarity(current_tags, ref_tags)
+            if similarity is None:
+                continue
+            elements = ref_html.get("elements") or len(ref_tags)
+            ratio = min(current_elements, elements) / max(1, max(current_elements, elements))
+            if best_structure is None or similarity > best_structure:
+                best_structure, best_ratio = similarity, ratio
+    structure_threshold = float(target.get("structure_similarity", 0.90))
+    if best_structure is not None:
+        checked = True
+        if best_structure < 0.75 or (best_ratio is not None and best_ratio < 0.5):
+            reasons.append(f"页面 DOM 结构明显变化（相似度 {best_structure:.2f}）")
+        elif best_structure < structure_threshold:
+            reasons.append(f"页面 DOM 结构相似度低于阈值（{best_structure:.2f} < {structure_threshold:.2f}）")
+
+    for key, label in ASSET_FEATURES:
+        previous = set()
+        recorded = False
+        for ref in refs:
+            value = (ref["fingerprint"].get("html") or {}).get(key)
+            if isinstance(value, list):
+                recorded = True
+                previous.update(_host(host) for host in value if _host(host))
+        if not recorded:
+            continue
+        current = {_host(host) for host in current_html.get(key, []) if _host(host) and _host(host) != origin}
+        previous = {host for host in previous if host and host != origin}
+        additions = sorted(current - previous)
+        removals = sorted(previous - current)
+        if additions:
+            checked = True
+            reasons.append(f"页面新增可信样本之外的外部{label}域名：" + ", ".join(additions))
+            if key == "form_hosts" or (key == "script_hosts" and target.get("strict_assets", True)):
+                escalate = True
+        if removals and key in {"form_hosts", "script_hosts"}:
+            checked = True
+            reasons.append(f"页面缺少可信样本中已有的外部{label}域名：" + ", ".join(removals))
+
+    current_meta = current_html.get("meta") or {}
+    reference_meta = [(ref["fingerprint"].get("html") or {}).get("meta") or {} for ref in refs]
+    for key in ("description", "og:title", "og:description", "og:url", "canonical"):
+        recorded_values = {meta.get(key) for meta in reference_meta if meta.get(key)}
+        if recorded_values and current_meta.get(key) not in recorded_values:
+            checked = True
+            reasons.append(f"页面 {key} 与可信/历史样本不一致")
+            break
+
+    current_headers = fingerprint.get("headers") or {}
+    reference_headers = [ref["fingerprint"].get("headers") or {} for ref in refs]
+    missing_headers = [header for header in SECURITY_HEADERS
+                       if any(header in headers for headers in reference_headers) and not current_headers.get(header)]
+    if missing_headers:
+        checked = True
+        reasons.append("页面缺少可信样本中已有的安全响应头：" + ", ".join(missing_headers))
+
+    metrics = {
+        "text_similarity": round(best_text, 3) if best_text is not None else None,
+        "structure_similarity": round(best_structure, 3) if best_structure is not None else None,
+        "element_ratio": round(best_ratio, 3) if best_ratio is not None else None,
+        "asset_escalation": escalate,
+        "inline_changed": bool((current_html.get("inline_sha") and any(
+            (ref["fingerprint"].get("html") or {}).get("inline_sha") not in {None, "", current_html.get("inline_sha")}
+            for ref in refs))),
+    }
+    return ("fail" if reasons else "pass" if checked else "unknown"), reasons, dangerous_redirect, True, metrics
+
+
+def _page_assessment(target, page, trusted, history=None):
+    fingerprint = page.get("fingerprint") if isinstance(page, dict) else None
+    refs = _fingerprint_refs(trusted, history)
+    if isinstance(fingerprint, dict) and refs:
+        return _enhanced_page_assessment(target, page, fingerprint, refs)
+    status, reasons, dangerous_redirect, fetched = _legacy_page_assessment(target, page, trusted)
+    return status, reasons, dangerous_redirect, fetched, {}
+
+
+
 def evaluate(target: dict, monitored: dict, references: list[dict],
-             endpoints: list[dict], baselines: list[dict]) -> dict:
+             endpoints: list[dict], baselines: list[dict], history: list[dict] | None = None,
+             official: dict | None = None) -> dict:
     """Assess one domain, preserving unknown evidence and per-IP learning rules.
 
     ``signals`` contains objects with a ``status`` of pass/fail/unknown. A DNS
@@ -198,7 +396,18 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
             ignored_baselines += 1
     known = _ips(row.get("ip") for row in trusted)
     observed = _ips(monitored.get("ips"))
-    new_ips = observed - known
+    by_ip = {}
+    for endpoint in endpoints or []:
+        addresses = _ips([endpoint.get("ip")])
+        if addresses:
+            by_ip[next(iter(addresses))] = endpoint
+    skipped = {ip for ip, endpoint in by_ip.items()
+               if endpoint.get("skipped") or (endpoint.get("tls") or {}).get("status") == "skipped"}
+    verified_observed = observed - skipped
+    new_ips = verified_observed - known
+    unverified_new = skipped - known
+    skipped_versions = sorted({ipaddress.ip_address(ip).version for ip in skipped})
+    skipped_label = "/".join(f"IPv{version}" for version in skipped_versions)
 
     support = Counter()
     reference_union = set()
@@ -220,6 +429,22 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
     disagreement = observed - reference_union if usable_count >= 2 else set()
     strong_disagreement = disagreement if consensus_ips else set()
     restricted = set() if target.get("allow_private", False) else {ip for ip in observed if _restricted(ip)}
+    official_source = str(target.get("official_ranges") or "")
+    outside_official = set()
+    official_signal = "not_configured"
+    if official_source:
+        networks = (official or {}).get("networks") or []
+        if not networks:
+            official_signal = "unknown"
+        else:
+            versions = {network.version for network in networks}
+            for ip in observed:
+                address = ipaddress.ip_address(ip)
+                if address.version not in versions:
+                    continue
+                if not any(address in network for network in networks if network.version == address.version):
+                    outside_official.add(ip)
+            official_signal = "fail" if outside_official else "pass"
 
     reasons = []
     if new_ips:
@@ -232,12 +457,19 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
         reasons.append(f"已忽略 {ignored_baselines} 条未验证、过期或有效期无法确认的历史记录")
     if restricted:
         reasons.append("解析结果包含未允许访问的内网或保留地址：" + ", ".join(sorted(restricted)))
+    if official_source and official_signal == "unknown":
+        reasons.append(f"官方地址段 {official_source} 尚未同步，暂不能校验解析地址归属")
+    elif official and official.get("stale"):
+        reasons.append(f"官方地址段 {official_source} 数据已过期，建议重新同步")
+    if outside_official:
+        shown = sorted(outside_official)[:10]
+        suffix = f" 等 {len(outside_official)} 个" if len(outside_official) > len(shown) else ""
+        reasons.append(f"解析 IP 不在 {official_source} 官方地址段内：" + ", ".join(shown) + suffix)
+    if skipped:
+        reasons.append(f"{len(skipped)} 个 {skipped_label} 地址未执行 TLS/网页验证（本机缺少对应地址族出口，仅做 DNS 比对）")
+    if unverified_new:
+        reasons.append(f"{len(unverified_new)} 个未验证地址不在可信基线：" + ", ".join(sorted(unverified_new)))
 
-    by_ip = {}
-    for endpoint in endpoints or []:
-        addresses = _ips([endpoint.get("ip")])
-        if addresses:
-            by_ip[next(iter(addresses))] = endpoint
     tls_security = set()
     tls_fault = set()
     tls_unknown = set()
@@ -245,14 +477,20 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
     content_unknown = set()
     content_fault = set()
     redirect_failed = set()
+    asset_escalation = set()
     candidates = set()
     per_ip = {}
     for ip in sorted(observed):
         endpoint = by_ip.get(ip, {})
+        if ip in skipped:
+            per_ip[ip] = {"tls": "skipped", "content": "skipped", "reference_support": support[ip],
+                          "skipped": True, "content_similarity": None, "structure_similarity": None,
+                          "element_ratio": None, "asset_escalation": False, "inline_changed": False}
+            continue
         tls = endpoint.get("tls") or {}
         page = endpoint.get("content") or {}
         tls_kind = _tls_kind(tls)
-        page_status, page_reasons, bad_redirect, fetched = "unknown", [], False, False
+        page_status, page_reasons, bad_redirect, fetched, metrics = "unknown", [], False, False, {}
         if tls_kind == "identity":
             tls_security.add(ip)
             reasons.append(f"{ip} 的 TLS 域名或信任链校验失败：{tls.get('reason', '证书身份不可信')}")
@@ -262,7 +500,7 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
         elif tls_kind != "pass":
             tls_unknown.add(ip)
         if tls_kind == "pass":
-            page_status, page_reasons, bad_redirect, fetched = _page_assessment(target, page, trusted)
+            page_status, page_reasons, bad_redirect, fetched, metrics = _page_assessment(target, page, trusted, history)
             if not fetched and page_status != "fail":
                 fetch_reason = _normal(str(page.get("reason_code", "")) + " " + str(page.get("reason", "")))
                 if any(word in fetch_reason for word in ("timeout", "timed out", "network_error", "connection", "fetch_error", "fetch_failed", "http_status", "超时", "连接失败", "抓取失败")):
@@ -274,10 +512,17 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
             content_unknown.add(ip)
         if bad_redirect:
             redirect_failed.add(ip)
+        if metrics.get("asset_escalation"):
+            asset_escalation.add(ip)
         if (monitored.get("status") == "ok" and ip in consensus_ips and tls_kind == "pass"
-                and fetched and page_status != "fail" and ip not in restricted):
+                and fetched and page_status != "fail" and ip not in restricted and ip not in outside_official):
             candidates.add(ip)
-        per_ip[ip] = {"tls": tls_kind, "content": page_status, "reference_support": support[ip]}
+        per_ip[ip] = {"tls": tls_kind, "content": page_status, "reference_support": support[ip],
+                      "content_similarity": metrics.get("text_similarity"),
+                      "structure_similarity": metrics.get("structure_similarity"),
+                      "element_ratio": metrics.get("element_ratio"),
+                      "asset_escalation": bool(metrics.get("asset_escalation")),
+                      "inline_changed": bool(metrics.get("inline_changed"))}
 
     dns_status = monitored.get("status", "unknown")
     dns_fault = dns_status in {"timeout", "servfail", "error", "nxdomain"} or (dns_status == "ok" and not observed)
@@ -291,11 +536,11 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
     if content_fault:
         reasons.append("部分 IP 的网页获取失败，未将其重复计为内容污染证据")
 
-    high = tls_security & strong_disagreement
+    high = (tls_security & strong_disagreement) | (tls_security & outside_official)
     if high:
         severity, category = "high", "suspected_pollution"
-        reasons.append("同一 IP 同时出现独立参照分歧和 TLS 身份异常，建议立即处置")
-    elif tls_security or restricted or contradicted_nxdomain or redirect_failed or (content_failed and disagreement):
+        reasons.append("同一 IP 同时出现独立参照分歧或官方地址段不符以及 TLS 身份异常，建议立即处置")
+    elif tls_security or restricted or contradicted_nxdomain or redirect_failed or asset_escalation or outside_official or (content_failed and disagreement):
         severity, category = "medium", "suspected_pollution"
     elif disagreement or content_failed:
         severity = "low"
@@ -304,24 +549,32 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
         severity, category = "fault", "availability"
     elif new_ips:
         severity, category = "low", "change"
-    elif not observed or tls_unknown or content_unknown:
+    elif not verified_observed or tls_unknown or content_unknown:
         severity, category = "unknown", "incomplete"
     else:
         severity, category = "normal", "normal"
         reasons.append("本次解析、TLS 和已配置的网页特征检查通过")
 
-    dns_signal = "fail" if new_ips or disagreement or restricted or contradicted_nxdomain else "unknown" if dns_fault or not observed else "pass"
-    tls_signal = "fail" if tls_security or tls_fault else "unknown" if tls_unknown or not observed else "pass"
-    content_signal = "fail" if content_failed else "unknown" if content_unknown or not observed else "pass"
+    dns_signal = "fail" if new_ips or disagreement or restricted or contradicted_nxdomain or official_signal == "fail" else "unknown" if dns_fault or not observed else "pass"
+    tls_signal = "fail" if tls_security or tls_fault else "unknown" if tls_unknown or not verified_observed else "pass"
+    content_signal = "fail" if content_failed else "unknown" if content_unknown or not verified_observed else "pass"
     return {
         "severity": severity,
         "category": category,
         "reasons": reasons,
         "signals": {
             "dns": {"status": dns_signal, "new_ips": sorted(new_ips), "reference_disagreement": sorted(disagreement),
-                    "reference_count": usable_count, "consensus_ips": sorted(consensus_ips), "restricted_ips": sorted(restricted)},
-            "tls": {"status": tls_signal, "failed_ips": sorted(tls_security), "fault_ips": sorted(tls_fault), "unknown_ips": sorted(tls_unknown)},
-            "content": {"status": content_signal, "failed_ips": sorted(content_failed), "unknown_ips": sorted(content_unknown)},
+                    "reference_count": usable_count, "consensus_ips": sorted(consensus_ips), "restricted_ips": sorted(restricted),
+                    "unverified_ips": sorted(skipped), "unverified_new_ips": sorted(unverified_new),
+                    "official_ranges": {"status": official_signal, "source": official_source,
+                                        "outside_ips": sorted(outside_official),
+                                        "count": len((official or {}).get("networks") or []),
+                                        "fetched_at": (official or {}).get("fetched_at"),
+                                        "stale": bool((official or {}).get("stale"))}},
+            "tls": {"status": tls_signal, "failed_ips": sorted(tls_security), "fault_ips": sorted(tls_fault),
+                    "unknown_ips": sorted(tls_unknown), "skipped_ips": sorted(skipped)},
+            "content": {"status": content_signal, "failed_ips": sorted(content_failed), "unknown_ips": sorted(content_unknown),
+                        "skipped_ips": sorted(skipped)},
         },
         "candidate_ips": sorted(candidates),
         "baseline_eligible": bool(candidates),

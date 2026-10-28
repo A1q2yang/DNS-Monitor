@@ -3,25 +3,54 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 import hmac
+import logging
 from pathlib import Path
 import sqlite3
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import Settings
-from .db import Database
-from .models import BaselineApproval, ResolverInput, TargetInput
-from .service import evidence_config
+from .db import Database, after
+from .models import (BaselineApproval, BaselineBatch, LoginInput, PasswordChange, ResolverInput,
+                     SmtpSettingsInput, TargetInput)
+from .notify import TEMPLATES, render_email, send_test, test_payload
+from .ranges import MICROSOFT365_SOURCE, refresh_ranges, source_status
+from .security import (hash_password, new_csrf_token, new_session_token, normalize_username,
+                       token_digest, verify_password)
+from .service import evidence_config, independent_references
 
 ASSETS = Path(__file__).parent
 SEVERITIES = {"normal", "low", "medium", "high", "fault", "unknown"}
+SESSION_COOKIE = "dnswatch_session"
+LOGIN_WINDOW_SECONDS = 900
+LOGIN_MAX_FAILURES = 5
+DUMMY_PASSWORD_HASH = hash_password("dnswatch-dummy-password")
+log = logging.getLogger(__name__)
+
+
+def _approval_blocker(database: Database, item: dict, ip: str) -> str | None:
+    target = database.get_config("targets", item["target_id"])
+    resolver = database.get_config("resolvers", item["resolver_id"])
+    if not target or not resolver:
+        return "目标或 DNS 已归档，不能批准旧记录"
+    if item["result"].get("config_snapshot") != evidence_config(target, resolver):
+        return "验证配置已改变，请重新采集后再批准"
+    check = next((endpoint for endpoint in item["endpoints"] if endpoint["ip"] == ip), {})
+    assessment = item["result"].get("per_ip", {}).get(ip, {})
+    if check.get("tls", {}).get("status") != "pass" or check.get("content", {}).get("status") == "fail" or assessment.get("content") == "fail" or check.get("blocked"):
+        return "该 IP 尚未通过 TLS 验证或存在网页异常，不能加入可信基线"
+    if item["status"] != "ok":
+        return "DNS 查询未完整成功，请复查后再批准"
+    if datetime.fromisoformat(item["checked_at"]) < datetime.now(timezone.utc) - timedelta(hours=24):
+        return "该次验证已超过24小时，请重新采集后再批准"
+    return None
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -31,17 +60,47 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app):
         database.initialize()
+        if database.user_count() == 0:
+            if settings.admin_password:
+                try:
+                    database.bootstrap_admin(normalize_username(settings.admin_username),
+                                             hash_password(settings.admin_password))
+                except ValueError as error:
+                    log.error("初始化管理员失败：%s", error)
+            else:
+                log.warning("尚未创建管理员。请设置 DNSWATCH_ADMIN_PASSWORD 后重启 Web 服务。")
         yield
 
-    app = FastAPI(title="DNSWatch · DNS 安全监控", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(title="DNS Monitor · DNS 安全监控", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.db = database
     app.state.settings = settings
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts), www_redirect=False)
     templates = Jinja2Templates(directory=str(ASSETS / "templates"))
 
+    def session_from_cookie(request: Request) -> dict | None:
+        token = request.cookies.get(SESSION_COOKIE, "")
+        return database.session_user(token_digest(token)) if token else None
+
+    def service_token_valid(request: Request) -> bool:
+        if not settings.token:
+            return False
+        actual = request.headers.get("authorization", "")
+        return hmac.compare_digest(actual.encode(), ("Bearer " + settings.token).encode())
+
+    def clear_session_cookie(response: Response):
+        response.delete_cookie(SESSION_COOKIE, path="/", samesite="strict", secure=settings.cookie_secure)
+
+    def set_session_cookie(response: Response, token: str):
+        response.set_cookie(SESSION_COOKIE, token, max_age=settings.session_hours * 3600,
+                            httponly=True, samesite="strict", secure=settings.cookie_secure, path="/")
+
     @app.middleware("http")
     async def protect(request: Request, call_next):
-        if request.url.path.startswith("/api/"):
+        path = request.url.path
+        is_api = path.startswith("/api/")
+        request.state.user = None
+        request.state.session = None
+        if is_api:
             if request.headers.get("sec-fetch-site") == "cross-site":
                 return JSONResponse({"detail": "禁止跨站访问管理 API"}, status_code=403)
             origin = request.headers.get("origin")
@@ -49,12 +108,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 parsed = urlsplit(origin)
                 if parsed.scheme not in {"http", "https"} or parsed.netloc != request.headers.get("host"):
                     return JSONResponse({"detail": "请求来源与管理页面不一致"}, status_code=403)
-            if settings.token:
-                actual = request.headers.get("authorization", "")
-                expected = "Bearer " + settings.token
-                if not hmac.compare_digest(actual.encode(), expected.encode()):
-                    return JSONResponse({"detail": "请输入有效的访问令牌"}, status_code=401, headers={"WWW-Authenticate": "Bearer"})
-            # JSON-only mutations reject browser form attacks, including missing Origin.
             try:
                 content_length = int(request.headers.get("content-length", "0") or "0")
             except ValueError:
@@ -64,11 +117,39 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if request.method in {"POST", "PATCH", "PUT"} and (content_length > 0 or request.headers.get("transfer-encoding")):
                 if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
                     return JSONResponse({"detail": "管理接口仅接受 JSON"}, status_code=415)
+            public = path in {"/api/auth/login", "/api/auth/session", "/api/health"}
+            if service_token_valid(request):
+                request.state.user = {"username": "service", "role": "admin", "service": True}
+            else:
+                session = session_from_cookie(request) if path != "/api/health" else None
+                request.state.session = session
+                if session:
+                    request.state.user = {"username": session["username"], "role": session["role"], "service": False}
+                elif not public:
+                    return JSONResponse({"detail": "请先登录"}, status_code=401, headers={"WWW-Authenticate": "Session"})
+                if session and request.method in {"POST", "PATCH", "PUT", "DELETE"}:
+                    supplied = request.headers.get("x-csrf-token", "")
+                    if not hmac.compare_digest(supplied.encode(), session["csrf"].encode()):
+                        return JSONResponse({"detail": "CSRF 校验失败，请刷新页面后重试"}, status_code=403)
+        elif path not in {"/login"} and not path.startswith("/static/") and path != "/favicon.ico":
+            session = session_from_cookie(request)
+            if not session:
+                return RedirectResponse("/login", status_code=303)
+            request.state.session = session
+            request.state.user = {"username": session["username"], "role": session["role"], "service": False}
+        elif path == "/login":
+            request.state.session = session_from_cookie(request)
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["Content-Security-Policy"] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-        if request.url.path.startswith("/api/"):
+        if request.url.scheme == "https" or settings.cookie_secure:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+        if is_api or path == "/login":
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -81,13 +162,137 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def conflict(request, exc):
         return JSONResponse({"detail": "配置已存在或引用记录已改变，请刷新后重试"}, status_code=409)
 
+    def require_admin(request: Request):
+        user = request.state.user
+        if not user or user.get("role") != "admin":
+            raise HTTPException(403, "需要管理员权限")
+
     @app.get("/")
     def index(request: Request):
-        return templates.TemplateResponse(request=request, name="index.html", context={"token_required": bool(settings.token)})
+        return templates.TemplateResponse(request=request, name="index.html", context={})
+
+    @app.get("/login")
+    def login_page(request: Request):
+        if request.state.session:
+            return RedirectResponse("/", status_code=303)
+        return templates.TemplateResponse(request=request, name="login.html", context={})
+
+    @app.post("/api/auth/login")
+    def login(body: LoginInput, request: Request, response: Response):
+        ip = request.client.host if request.client else ""
+        username = body.username.strip()[:64]
+        try:
+            username = normalize_username(username)
+        except ValueError:
+            pass
+        if database.recent_failures(username, ip, LOGIN_WINDOW_SECONDS) >= LOGIN_MAX_FAILURES:
+            raise HTTPException(429, "登录失败次数过多，请 15 分钟后再试", headers={"Retry-After": "900"})
+        user = database.find_user(username)
+        valid = verify_password(body.password, user["password_hash"] if user else DUMMY_PASSWORD_HASH)
+        database.record_login_attempt(username, ip, bool(valid and user))
+        if not (valid and user):
+            raise HTTPException(401, "用户名或密码错误")
+        old_token = request.cookies.get(SESSION_COOKIE, "")
+        if old_token:
+            database.delete_session(token_digest(old_token))
+        token, csrf = new_session_token(), new_csrf_token()
+        database.create_session(user["id"], token_digest(token), csrf,
+                                after(settings.session_hours * 3600),
+                                request.headers.get("user-agent", ""), ip)
+        set_session_cookie(response, token)
+        return {"user": {"username": user["username"], "role": user["role"]}, "csrf": csrf}
+
+    @app.get("/api/auth/session")
+    def auth_session(request: Request):
+        user = request.state.user
+        if not user:
+            raise HTTPException(401, "请先登录")
+        session = request.state.session
+        return {"user": {"username": user["username"], "role": user["role"]},
+                "csrf": session["csrf"] if session else None,
+                "service": bool(user.get("service"))}
+
+    @app.post("/api/auth/logout")
+    def logout(request: Request, response: Response):
+        session = request.state.session
+        if session:
+            database.delete_session(session["token_hash"])
+        clear_session_cookie(response)
+        return {"ok": True}
+
+    @app.post("/api/auth/password")
+    def change_password(body: PasswordChange, request: Request):
+        session = request.state.session
+        if not session:
+            raise HTTPException(403, "仅登录会话可以修改密码")
+        user = database.find_user(session["username"])
+        if not user or not verify_password(body.current_password, user["password_hash"]):
+            raise HTTPException(401, "当前密码不正确")
+        database.update_password(user["id"], hash_password(body.new_password))
+        database.delete_other_sessions(user["id"], session["token_hash"])
+        return {"ok": True}
 
     @app.get("/api/health")
     def health():
-        return {"status": "ok", "worker_online": database.worker_status()["online"]}
+        return {"status": "ok"}
+
+    def smtp_payload() -> dict:
+        return {"settings": database.smtp_settings(), "templates": TEMPLATES,
+                "password_configured": bool(settings.smtp_password)}
+
+    @app.get("/api/notifications/settings")
+    def notification_settings(request: Request):
+        require_admin(request)
+        return smtp_payload()
+
+    @app.patch("/api/notifications/settings")
+    def update_notification_settings(body: SmtpSettingsInput, request: Request):
+        require_admin(request)
+        database.update_smtp_settings(body.model_dump())
+        return smtp_payload()
+
+    @app.post("/api/notifications/test")
+    def test_notification(request: Request, severity: str = Query("high")):
+        require_admin(request)
+        if severity not in {"low", "medium", "high", "fault"}:
+            raise HTTPException(422, "未知的测试等级")
+        try:
+            return send_test(database, settings, severity)
+        except ValueError as error:
+            raise HTTPException(422, str(error)) from error
+        except Exception as error:
+            log.warning("测试邮件发送失败：%s", error)
+            raise HTTPException(502, "测试邮件发送失败，请检查 SMTP 配置与网络连通性") from error
+
+    @app.get("/api/notifications")
+    def notification_history(request: Request, limit: int = Query(50, ge=1, le=200)):
+        require_admin(request)
+        return {"items": database.notifications_history(limit)}
+
+    @app.get("/api/notifications/preview")
+    def preview_notification(request: Request, template: str = Query("card"), severity: str = Query("high")):
+        require_admin(request)
+        if template not in TEMPLATES:
+            raise HTTPException(422, "未知的邮件模板")
+        if severity not in {"low", "medium", "high", "fault"}:
+            raise HTTPException(422, "未知的预览等级")
+        _, _, html = render_email(template, test_payload(severity), settings.public_url)
+        return HTMLResponse(html)
+
+    @app.get("/api/ranges")
+    def range_sources(request: Request):
+        require_admin(request)
+        return {"sources": source_status(database, settings)}
+
+    @app.post("/api/ranges/refresh")
+    async def refresh_official_ranges(request: Request):
+        require_admin(request)
+        try:
+            result = await refresh_ranges(database, settings, MICROSOFT365_SOURCE)
+        except Exception as error:
+            log.warning("官方地址段刷新失败：%s", error)
+            raise HTTPException(502, "官方地址段刷新失败，请检查外网连通性") from error
+        return {"ok": True, **result}
 
     @app.get("/api/dashboard")
     def dashboard():
@@ -144,7 +349,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/resolvers")
     def resolvers():
-        return {"items": database.list_config("resolvers")}
+        items = database.list_config("resolvers")
+        health = database.resolver_health()
+        selected = {item["id"] for item in independent_references(
+            [item for item in items if item["role"] == "reference" and item["enabled"]])}
+        for item in items:
+            item["health"] = health.get(item["id"])
+            item["independent"] = item["role"] != "reference" or item["id"] in selected
+        return {"items": items}
 
     @app.post("/api/resolvers", status_code=201)
     def add_resolver(body: ResolverInput):
@@ -207,24 +419,49 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         item = database.observation(body.observation_id)
         if not item or body.ip not in item["ips"]:
             raise HTTPException(422, "所选 IP 不属于该次解析记录")
-        target = database.get_config("targets", item["target_id"])
-        resolver = database.get_config("resolvers", item["resolver_id"])
-        if not target or not resolver:
-            raise HTTPException(409, "目标或 DNS 已归档，不能批准旧记录")
-        if item["result"].get("config_snapshot") != evidence_config(target, resolver):
-            raise HTTPException(409, "验证配置已改变，请重新采集后再批准")
-        check = next((e for e in item["endpoints"] if e["ip"] == body.ip), {})
-        assessment = item["result"].get("per_ip", {}).get(body.ip, {})
-        if check.get("tls", {}).get("status") != "pass" or check.get("content", {}).get("status") == "fail" or assessment.get("content") == "fail" or check.get("blocked"):
-            raise HTTPException(409, "该 IP 尚未通过 TLS 验证或存在网页异常，不能加入可信基线")
-        if item["status"] != "ok":
-            raise HTTPException(409, "DNS 查询未完整成功，请复查后再批准")
-        if datetime.fromisoformat(item["checked_at"]) < datetime.now(timezone.utc) - timedelta(hours=24):
-            raise HTTPException(409, "该次验证已超过24小时，请重新采集后再批准")
+        blocker = _approval_blocker(database, item, body.ip)
+        if blocker:
+            raise HTTPException(409, blocker)
         baseline = database.add_baseline(item, body.ip, "manual", body.expires_days)
         if baseline is None:
             raise HTTPException(409, "配置或信任状态已改变，请重新采集后再批准")
         return baseline
+
+    @app.post("/api/baselines/batch")
+    def approve_baselines_batch(body: BaselineBatch):
+        approved, skipped, details, seen = 0, 0, [], set()
+        for identifier in dict.fromkeys(body.observation_ids):
+            item = database.observation(identifier)
+            if not item:
+                skipped += 1
+                if len(details) < 50:
+                    details.append({"observation_id": identifier, "reason": "解析记录不存在"})
+                continue
+            for ip in item.get("ips", []):
+                key = (item["target_id"], item["resolver_id"], ip)
+                if key in seen:
+                    continue
+                seen.add(key)
+                blocker = _approval_blocker(database, item, ip)
+                if blocker:
+                    skipped += 1
+                    if len(details) < 50:
+                        details.append({"observation_id": identifier, "ip": ip, "reason": blocker})
+                    continue
+                baseline = database.add_baseline(item, ip, "manual", body.expires_days)
+                if baseline is None:
+                    skipped += 1
+                    if len(details) < 50:
+                        details.append({"observation_id": identifier, "ip": ip, "reason": "配置或信任状态已改变，请重新采集后再批准"})
+                else:
+                    approved += 1
+        return {"approved": approved, "skipped": skipped,
+                "observations": len(body.observation_ids), "details": details}
+
+    @app.get("/api/baselines/candidates")
+    def baseline_candidates(request: Request):
+        require_admin(request)
+        return {"items": database.baseline_candidates()}
 
     @app.delete("/api/baselines/{identifier}")
     def revoke_baseline(identifier: int):

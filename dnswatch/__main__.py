@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import ipaddress
 import logging
+import sys
 from pathlib import Path
 
 from .config import Settings
@@ -11,7 +12,7 @@ from .db import Database
 
 
 def main():
-    parser = argparse.ArgumentParser(description="DNSWatch · 企业 DNS 安全监控")
+    parser = argparse.ArgumentParser(description="DNS Monitor · 企业 DNS 安全监控")
     sub = parser.add_subparsers(dest="command", required=True)
     web = sub.add_parser("serve", help="启动 Web 管理页面")
     web.add_argument("--host", default="127.0.0.1")
@@ -33,10 +34,12 @@ def main():
             local = args.host == "localhost" or ipaddress.ip_address(args.host).is_loopback
         except ValueError:
             local = False
-        if not local and not settings.token:
-            parser.error("对外监听须设置 DNSWATCH_TOKEN，并将管理域名加入 DNSWATCH_ALLOWED_HOSTS")
+        if not local and not settings.cookie_secure:
+            parser.error("对外监听必须通过 HTTPS 反向代理并设置 DNSWATCH_COOKIE_SECURE=1，同时配置 DNSWATCH_ALLOWED_HOSTS；或改为只绑定 127.0.0.1")
         uvicorn.run(create_app(settings), host=args.host, port=args.port, proxy_headers=False)
     elif args.command in {"worker", "scan"}:
+        if sys.platform == "win32":
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
         from .service import run_worker
         if args.command == "scan":
             targets = database.list_config("targets")

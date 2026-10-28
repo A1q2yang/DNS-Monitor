@@ -5,16 +5,16 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="theme-color" content="#122b2d">
-  <title>守望 DNS · 安全监控</title>
+  <title>DNS Monitor · 安全监控</title>
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">跳转至主要内容</a>
   <aside class="sidebar" id="sidebar" aria-label="主导航">
-    <a class="brand" href="#overview" aria-label="守望 DNS 首页">
+    <a class="brand" href="#overview" aria-label="DNS Monitor 首页">
       <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M16 3 27 7v9c0 6-5 10-11 13C10 26 5 22 5 16V7Z"/><path d="m11 16 3.5 3.5L22 12"/></svg></span>
-      <span><strong>守望 DNS</strong><small>DNS SECURITY MONITOR</small></span>
+      <span><strong>DNS Monitor</strong><small>DNS SECURITY MONITOR</small></span>
     </a>
     <div class="nav-label">工作空间</div>
     <nav class="navigation">
@@ -22,8 +22,9 @@
       <a href="#targets" class="nav-item" data-view="targets"><span class="nav-icon" data-icon="globe"></span><span>监控目标</span><span id="target-count" class="nav-count">0</span></a>
       <a href="#observations" class="nav-item" data-view="observations"><span class="nav-icon" data-icon="layers"></span><span>解析记录</span></a>
       <a href="#alerts" class="nav-item" data-view="alerts"><span class="nav-icon" data-icon="bell"></span><span>告警事件</span><span id="alert-count" class="nav-count alert-count" hidden>0</span></a>
-      <a href="#baselines" class="nav-item" data-view="baselines"><span class="nav-icon" data-icon="shield"></span><span>可信基线</span></a>
+      <a href="#baselines" class="nav-item" data-view="baselines"><span class="nav-icon" data-icon="shield"></span><span>可信与官方段</span></a>
       <a href="#resolvers" class="nav-item" data-view="resolvers"><span class="nav-icon" data-icon="server"></span><span>DNS 配置</span></a>
+      <a href="#settings" class="nav-item" data-view="settings"><span class="nav-icon" data-icon="lock"></span><span>系统设置</span></a>
     </nav>
     <div class="sidebar-note"><span data-icon="lock"></span><div><strong>独立验证 · 证据留存</strong><p>DNS、TLS 与网页特征联合监测<br>不接入第三方威胁情报服务</p></div></div>
     <div class="sidebar-footer"><span class="status-dot" id="sidebar-worker-dot"></span><div><strong id="sidebar-worker">正在连接采集服务</strong><small>企业内网监测</small></div><button class="icon-button sidebar-help" data-action="help" aria-label="运行帮助"><span data-icon="help"></span></button></div>
@@ -32,13 +33,13 @@
   <main id="main" class="main" tabindex="-1">
     <header class="topbar">
       <div class="breadcrumbs"><button class="icon-button menu-toggle" data-action="menu" aria-label="展开导航"><span data-icon="menu"></span></button><span class="breadcrumb-label">安全工作台</span><span class="breadcrumb-slash">/</span><span id="breadcrumb-current">监控总览</span></div>
-      <div class="topbar-tools"><span id="connection-status" class="connection-status"><i class="status-dot"></i><span>连接中</span></span><span class="topbar-divider"></span><button class="icon-button" data-action="auth" title="访问令牌" aria-label="设置访问令牌"><span data-icon="key"></span></button><button class="icon-button" data-action="help" title="使用帮助" aria-label="使用帮助"><span data-icon="help"></span></button><span class="avatar" aria-label="本地管理工作空间">本</span></div>
+      <div class="topbar-tools"><span id="connection-status" class="connection-status"><i class="status-dot"></i><span>连接中</span></span><span class="topbar-divider"></span><button class="icon-button" data-action="auth" title="修改密码" aria-label="修改登录密码"><span data-icon="key"></span></button><button class="icon-button" data-action="logout" title="退出登录" aria-label="退出登录"><span data-icon="arrow"></span></button><button class="icon-button" data-action="help" title="使用帮助" aria-label="使用帮助"><span data-icon="help"></span></button><span class="avatar" id="user-avatar" aria-label="当前登录用户">本</span></div>
     </header>
     <div class="workspace">
       <section class="page-heading"><div><div class="eyebrow" id="page-eyebrow">NETWORK INTEGRITY</div><h1 id="page-title">监控总览</h1><p id="page-description">看见每一次解析变化，让异常有据可查。</p></div><div class="heading-actions"><button class="button button-secondary" data-action="refresh" id="refresh-button"><span data-icon="refresh"></span><span>刷新</span></button><button class="button button-primary" data-action="primary" id="primary-button"><span data-icon="plus"></span><span id="primary-label">添加监控目标</span></button></div></section>
       <div id="notice" class="notice" role="status" hidden></div>
       <section id="view" aria-live="polite" aria-busy="true"><div class="initial-loading"><span class="spinner"></span><span>正在读取监控数据…</span></div></section>
-      <footer class="workspace-footer"><span>守望 DNS <span class="footer-dot">·</span> 持续观测，独立验证</span><span id="updated-at">每 15 秒自动刷新</span></footer>
+      <footer class="workspace-footer"><span>DNS Monitor <span class="footer-dot">·</span> 持续观测，独立验证</span><span id="updated-at">每 15 秒自动刷新</span></footer>
     </div>
   </main>
   <dialog id="modal" class="modal" aria-labelledby="modal-title"><div class="modal-heading"><div><div class="eyebrow">DNS WATCH</div><h2 id="modal-title"></h2></div><button class="icon-button" data-action="close-modal" aria-label="关闭窗口"><span data-icon="close"></span></button></div><div id="modal-body"></div></dialog>

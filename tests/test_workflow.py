@@ -21,7 +21,7 @@ def test_complete_collection_auto_verifies_only_reference_supported_addresses(db
     for name, address, host in [("ref1", "8.8.8.8", "one.example"), ("ref2", "9.9.9.9", "two.example")]:
         add_resolver(db, name=name, address=address, role="reference", transport="doh", doh_url=f"https://{host}/dns-query")
 
-    async def query(domain, resolver, timeout):
+    async def query(domain, resolver, timeout, **kwargs):
         return dns_answer(resolver)
 
     async def inspect(domain, ip, target, **kwargs):
@@ -43,10 +43,39 @@ def test_complete_collection_auto_verifies_only_reference_supported_addresses(db
 
 
 @pytest.mark.asyncio
+async def test_auto_baseline_ignores_unreachable_ipv6(db, settings, monkeypatch):
+    target = add_target(db)
+    add_resolver(db)
+    for name, address, host in [("ref1", "8.8.8.8", "one.example"), ("ref2", "9.9.9.9", "two.example")]:
+        add_resolver(db, name=name, address=address, role="reference", transport="doh", doh_url=f"https://{host}/dns-query")
+    ipv6 = "2603:1047:1:168::12"
+
+    async def query(domain, resolver, timeout, **kwargs):
+        answer = dns_answer(resolver)
+        if resolver["role"] == "monitored":
+            answer["ips"] = ["1.1.1.1", ipv6]
+        return answer
+
+    async def inspect(domain, ip, target, **kwargs):
+        if ":" in ip:
+            return {"ip": ip, "skipped": True, "tls": {"status": "skipped"}, "content": {"status": "skipped"}}
+        return endpoint(ip)
+
+    monkeypatch.setattr(service, "query_dns", query)
+    monkeypatch.setattr(service, "inspect_endpoint", inspect)
+    observation = (await service.collect_target(db, settings, target["id"]))[0]
+    assert observation["result"]["signals"]["dns"]["unverified_ips"] == [ipv6]
+    assert observation["result"]["signals"]["content"]["skipped_ips"] == [ipv6]
+    baselines = db.baselines()
+    assert len(baselines) == 1 and baselines[0]["ip"] == "1.1.1.1"
+    assert baselines[0]["source"] == "reference_verified"
+
+
+@pytest.mark.asyncio
 async def test_without_reference_consensus_history_does_not_become_trusted(db, settings, monkeypatch):
     target, watched = add_target(db), add_resolver(db)
 
-    async def query(domain, resolver, timeout):
+    async def query(domain, resolver, timeout, **kwargs):
         return dns_answer(resolver)
 
     async def inspect(domain, ip, target, **kwargs):
@@ -69,7 +98,7 @@ async def test_high_alert_is_immediate_and_failed_tls_cannot_enter_baseline(db, 
     for n, address in enumerate(("8.8.8.8", "9.9.9.9")):
         add_resolver(db, name=f"ref{n}", address=address, role="reference", transport="doh", doh_url=f"https://ref{n}.example/dns-query")
 
-    async def query(domain, resolver, timeout):
+    async def query(domain, resolver, timeout, **kwargs):
         return dns_answer(resolver, "5.5.5.5" if resolver["role"] == "monitored" else "1.1.1.1")
 
     async def inspect(domain, ip, target, **kwargs):
@@ -149,6 +178,16 @@ def test_expired_baseline_is_not_used(db):
     assert db.baselines() == []
 
 
+def test_worker_can_reacquire_its_own_expired_lease_after_sleep(db):
+    add_target(db)
+    assert db.acquire_worker("worker-one")
+    with db.connect() as conn:
+        conn.execute("UPDATE worker_lease SET expires_at=?", (after(-1),))
+    assert db.acquire_worker("worker-one")
+    assert db.heartbeat("worker-one")
+    db.release_worker("worker-one")
+
+
 def test_worker_lease_recovery_and_job_dedup(db):
     target = add_target(db)
     one = db.enqueue(target["id"])
@@ -171,7 +210,7 @@ def test_worker_lease_recovery_and_job_dedup(db):
 async def test_manual_queue_worker_end_to_end_and_lease_cleanup(db, settings, monkeypatch):
     target, resolver = add_target(db), add_resolver(db)
 
-    async def query(domain, resolver, timeout):
+    async def query(domain, resolver, timeout, **kwargs):
         return dns_answer(resolver)
 
     async def inspect(domain, ip, target, **kwargs):
@@ -190,7 +229,7 @@ async def test_manual_queue_worker_end_to_end_and_lease_cleanup(db, settings, mo
 async def test_configuration_changed_during_probe_is_preserved_without_trust(db, settings, monkeypatch):
     target, resolver = add_target(db), add_resolver(db)
 
-    async def query(domain, resolver, timeout):
+    async def query(domain, resolver, timeout, **kwargs):
         db.update_config("targets", target["id"], {"domain": "changed.example"})
         return dns_answer(resolver)
 
@@ -242,7 +281,7 @@ def test_reference_requires_authenticated_fixed_bootstrap(client):
 def test_api_bearer_auth_origin_and_host_enforcement(settings):
     secured = replace(settings, token="test-secret")
     with TestClient(create_app(secured)) as client:
-        assert client.get("/").status_code == 200
+        assert client.get("/", follow_redirects=False).status_code == 303
         assert client.get("/api/dashboard").status_code == 401
         headers = {"Authorization": "Bearer test-secret"}
         assert client.get("/api/dashboard", headers=headers).status_code == 200
@@ -251,6 +290,52 @@ def test_api_bearer_auth_origin_and_host_enforcement(settings):
         assert client.get("/api/dashboard", headers={**headers, "Host": "attacker.example"}).status_code == 400
         assert client.post("/api/targets", content='{"domain":"example.com"}', headers={**headers, "Content-Type": "text/plain"}).status_code == 415
         assert client.get("/api/dashboard", headers=headers).headers["Cache-Control"] == "no-store"
+
+
+def test_login_is_required_for_pages_and_api(settings):
+    with TestClient(create_app(settings)) as client:
+        page = client.get("/", follow_redirects=False)
+        assert page.status_code == 303 and page.headers["location"] == "/login"
+        assert client.get("/api/dashboard").status_code == 401
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/login").status_code == 200
+
+
+def test_login_cookie_csrf_and_logout(settings):
+    with TestClient(create_app(settings)) as client:
+        login = client.post("/api/auth/login", json={"username": "admin", "password": "test-password-123"})
+        assert login.status_code == 200
+        cookie = login.headers["set-cookie"].lower()
+        assert "httponly" in cookie and "samesite=strict" in cookie
+        csrf = login.json()["csrf"]
+        assert csrf and client.get("/api/dashboard").status_code == 200
+        assert client.post("/api/targets", json={"domain": "csrf.example"}).status_code == 403
+        created = client.post("/api/targets", json={"domain": "csrf.example"}, headers={"X-CSRF-Token": csrf})
+        assert created.status_code == 201
+        assert client.post("/api/auth/logout", headers={"X-CSRF-Token": csrf}).status_code == 200
+        assert client.get("/api/dashboard").status_code == 401
+
+
+def test_login_failure_is_generic_and_rate_limited(settings):
+    with TestClient(create_app(settings)) as client:
+        for _ in range(5):
+            response = client.post("/api/auth/login", json={"username": "admin", "password": "wrong-password"})
+            assert response.status_code == 401
+            assert response.json()["detail"] == "用户名或密码错误"
+        blocked = client.post("/api/auth/login", json={"username": "admin", "password": "test-password-123"})
+        assert blocked.status_code == 429
+
+
+def test_password_change_invalidates_old_password(settings):
+    with TestClient(create_app(settings)) as client:
+        login = client.post("/api/auth/login", json={"username": "admin", "password": "test-password-123"})
+        csrf = login.json()["csrf"]
+        changed = client.post("/api/auth/password", headers={"X-CSRF-Token": csrf},
+                              json={"current_password": "test-password-123", "new_password": "another-strong-pass-456"})
+        assert changed.status_code == 200
+        client.post("/api/auth/logout", headers={"X-CSRF-Token": csrf})
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "test-password-123"}).status_code == 401
+        assert client.post("/api/auth/login", json={"username": "admin", "password": "another-strong-pass-456"}).status_code == 200
 
 
 def test_manual_baseline_requires_same_config_and_verified_tls(client, db):
@@ -299,7 +384,7 @@ async def test_inflight_configuration_changes_cannot_establish_trust(db, setting
     for n, address in enumerate(("8.8.8.8", "9.9.9.9")):
         refs.append(add_resolver(db, name=f"ref{n}", address=address, role="reference", transport="doh", doh_url=f"https://ref{n}.example/dns-query"))
 
-    async def query(domain, resolver, timeout):
+    async def query(domain, resolver, timeout, **kwargs):
         return dns_answer(resolver)
 
     async def inspect(domain, ip, target, **kwargs):
@@ -374,3 +459,132 @@ def test_high_event_requires_repeated_complete_recovery_with_references(db):
     for index in range(2):
         db.save_observation(target, resolver, dns_answer(resolver), [], [endpoint()], result("normal"))
         assert db.alerts()[0]["status"] == ("open" if index == 0 else "resolved")
+
+
+def test_target_detection_settings_defaults_and_validation(client):
+    target = client.post("/api/targets", json={"domain": "settings.example"}).json()
+    assert target["content_mode"] == "auto"
+    assert target["strict_assets"] is True
+    assert target["text_similarity"] == 0.85
+    assert target["structure_similarity"] == 0.90
+    assert target["request_timeout"] == 10
+    assert target["ip_families"] == "auto"
+    assert target["official_ranges"] == ""
+    changed = client.patch(f"/api/targets/{target['id']}", json={
+        "content_mode": "text", "strict_assets": False, "text_similarity": 0.9,
+        "structure_similarity": 0.8, "request_timeout": 15, "ip_families": "ipv4",
+        "official_ranges": "microsoft365",
+    }).json()
+    assert changed["content_mode"] == "text" and changed["strict_assets"] is False
+    assert changed["text_similarity"] == 0.9 and changed["request_timeout"] == 15
+    assert changed["ip_families"] == "ipv4" and changed["official_ranges"] == "microsoft365"
+    assert client.post("/api/targets", json={"domain": "bad-mode.example", "content_mode": "bogus"}).status_code == 422
+    assert client.post("/api/targets", json={"domain": "bad-threshold.example", "text_similarity": 1.5}).status_code == 422
+    assert client.post("/api/targets", json={"domain": "bad-timeout.example", "request_timeout": 1}).status_code == 422
+    assert client.post("/api/targets", json={"domain": "bad-family.example", "ip_families": "both"}).status_code == 422
+    assert client.post("/api/targets", json={"domain": "bad-ranges.example", "official_ranges": "custom"}).status_code == 422
+
+
+def test_recent_fingerprints_are_read_from_stored_endpoints(db):
+    target, resolver = add_target(db), add_resolver(db)
+    item = endpoint()
+    item["content"]["fingerprint"] = {
+        "version": 1, "kind": "html", "body_sha256": "body",
+        "text": {"len": 120, "simhash": "abc", "sha256": ""},
+        "html": {"dom_tags": ["html", "body"], "skeleton_sha": "skeleton", "meta": {}},
+        "headers": {},
+    }
+    db.save_observation(target, resolver, dns_answer(resolver), [], [item], result("low"))
+    stored = db.recent_fingerprints(target["id"], resolver["id"])
+    assert len(stored) == 1
+    assert stored[0]["fingerprint"]["kind"] == "html"
+    assert stored[0]["text"].startswith("Example Domain")
+
+
+def test_observation_list_includes_signal_summary(client, db):
+    target, resolver = add_target(db), add_resolver(db)
+    evidence = {"severity": "low", "category": "change", "reasons": ["evidence"],
+                "signals": {"dns": {"status": "pass", "official_ranges": {"status": "pass", "source": "microsoft365", "outside_ips": []}},
+                            "tls": {"status": "pass", "skipped_ips": ["2001:db8::1"]},
+                            "content": {"status": "pass", "skipped_ips": ["2001:db8::1"]}},
+                "per_ip": {"1.1.1.1": {"tls": "pass", "content": "pass", "content_similarity": 0.9,
+                                       "structure_similarity": 0.95}},
+                "candidate_ips": ["1.1.1.1"], "baseline_eligible": True}
+    db.save_observation(target, resolver, dns_answer(resolver), [], [endpoint()], evidence)
+    item = client.get("/api/observations").json()["items"][0]
+    assert item["signals"]["dns"]["status"] == "pass"
+    assert item["official"]["status"] == "pass"
+    assert item["skipped_count"] == 1
+    assert item["candidate_count"] == 1
+    assert item["baseline_eligible"] is True
+    assert item["content_similarity"] == 0.9
+
+
+def test_baseline_candidates_endpoint_and_removal(client, db):
+    target, resolver = add_target(db), add_resolver(db)
+    evidence = {**result("low"), "signals": {"dns": {"status": "pass"}},
+                "per_ip": {"1.1.1.1": {"tls": "pass", "content": "pass"}},
+                "candidate_ips": ["1.1.1.1"], "baseline_eligible": True}
+    item = db.save_observation(target, resolver, dns_answer(resolver), [], [endpoint()], evidence)
+    candidates = client.get("/api/baselines/candidates").json()["items"]
+    assert len(candidates) == 1 and candidates[0]["ip"] == "1.1.1.1"
+    assert candidates[0]["observation_id"] == item["id"]
+    db.add_baseline(item, "1.1.1.1", "manual", 90)
+    assert client.get("/api/baselines/candidates").json()["items"] == []
+
+
+def test_resolver_health_and_reference_independence(client, db):
+    target, monitored = add_target(db), add_resolver(db)
+    first = add_resolver(db, name="ref-one", address="1.1.1.1", role="reference", transport="doh",
+                         doh_url="https://same.example/dns-query")
+    second = add_resolver(db, name="ref-two", address="1.0.0.1", role="reference", transport="doh",
+                          doh_url="https://same.example/dns-query")
+    answer = dns_answer(monitored)
+    answer["latency_ms"] = 5
+    references = [{"resolver_id": first["id"], "status": "ok", "latency_ms": 10, "checked_at": now_utc(), "ips": ["1.1.1.1"]},
+                  {"resolver_id": second["id"], "status": "timeout", "latency_ms": None, "checked_at": now_utc(), "ips": []}]
+    db.save_observation(target, monitored, answer, references, [endpoint()], result("low"))
+    items = client.get("/api/resolvers").json()["items"]
+    by_id = {item["id"]: item for item in items}
+    assert by_id[monitored["id"]]["health"]["queries"] == 1
+    assert by_id[monitored["id"]]["health"]["avg_latency_ms"] == 5.0
+    assert by_id[first["id"]]["health"]["queries"] == 1
+    assert by_id[first["id"]]["independent"] is True
+    assert by_id[second["id"]]["independent"] is False
+
+
+def test_alerts_and_dashboard_expose_signal_summary(client, db):
+    target, resolver = add_target(db), add_resolver(db)
+    answer = dns_answer(resolver)
+    evidence = {**result("low"), "signals": {"dns": {"status": "pass",
+                                                       "official_ranges": {"status": "pass", "source": "microsoft365", "outside_ips": []}},
+                                             "tls": {"status": "pass", "skipped_ips": []},
+                                             "content": {"status": "pass", "skipped_ips": []}},
+                "per_ip": {"1.1.1.1": {"tls": "pass", "content": "pass"}},
+                "candidate_ips": [], "baseline_eligible": False}
+    db.save_observation(target, resolver, answer, [], [endpoint()], evidence)
+    db.save_observation(target, resolver, answer, [], [endpoint()], evidence)
+    alert = client.get("/api/alerts?status=open").json()["items"][0]
+    assert alert["signals"]["dns"]["status"] == "pass"
+    assert alert["streak_count"] >= 2
+    assert alert["notification_status"] == "pending"
+    dashboard = client.get("/api/dashboard").json()
+    assert dashboard["signal_coverage"]["dns"]["pass"] >= 2
+    assert dashboard["notifications_pending"] >= 1
+    assert dashboard["signal_trends"] and dashboard["signal_trends"][0]["dns_fail"] == 0
+
+
+def test_batch_baseline_approval_approves_only_eligible_ips(client, db):
+    target, resolver = add_target(db), add_resolver(db)
+    answer = dns_answer(resolver)
+    answer["ips"] = ["1.1.1.1", "8.8.8.8"]
+    evidence = {**result("low"), "config_snapshot": service.evidence_config(target, resolver)}
+    checks = [endpoint(ip="1.1.1.1"), endpoint(ip="8.8.8.8", tls="fail", content="unknown")]
+    item = db.save_observation(target, resolver, answer, [], checks, evidence)
+    response = client.post("/api/baselines/batch", json={"observation_ids": [item["id"]]})
+    assert response.status_code == 200
+    summary = response.json()
+    assert summary["approved"] == 1 and summary["skipped"] == 1
+    baselines = db.baselines()
+    assert len(baselines) == 1 and baselines[0]["ip"] == "1.1.1.1"
+    assert baselines[0]["source"] == "manual"

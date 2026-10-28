@@ -16,6 +16,13 @@ class Settings:
     confirmation_count: int = 2
     baseline_days: int = 90
     max_response_bytes: int = 262144
+    admin_username: str = "admin"
+    admin_password: str = ""
+    session_hours: int = 12
+    cookie_secure: bool = False
+    public_url: str = "http://127.0.0.1:8765"
+    smtp_password: str = ""
+    range_max_age_hours: int = 24
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -26,4 +33,11 @@ class Settings:
             allowed_hosts=tuple(h.strip() for h in hosts.split(",") if h.strip()),
             timeout=max(1.0, min(float(os.getenv("DNSWATCH_TIMEOUT", "5")), 30.0)),
             concurrency=max(1, min(int(os.getenv("DNSWATCH_CONCURRENCY", "8")), 32)),
+            admin_username=(os.getenv("DNSWATCH_ADMIN_USER", "admin").strip() or "admin"),
+            admin_password=os.getenv("DNSWATCH_ADMIN_PASSWORD", ""),
+            session_hours=max(1, min(int(os.getenv("DNSWATCH_SESSION_HOURS", "12")), 168)),
+            cookie_secure=os.getenv("DNSWATCH_COOKIE_SECURE", "0").strip().lower() in {"1", "true", "yes"},
+            public_url=os.getenv("DNSWATCH_PUBLIC_URL", "http://127.0.0.1:8765").strip() or "http://127.0.0.1:8765",
+            smtp_password=os.getenv("DNSWATCH_SMTP_PASSWORD", ""),
+            range_max_age_hours=max(1, min(int(os.getenv("DNSWATCH_RANGE_MAX_AGE_HOURS", "24")), 168)),
         )
