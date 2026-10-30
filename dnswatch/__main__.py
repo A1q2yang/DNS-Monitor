@@ -4,7 +4,6 @@ import argparse
 import asyncio
 import ipaddress
 import logging
-import sys
 from pathlib import Path
 
 from .config import Settings
@@ -38,8 +37,6 @@ def main():
             parser.error("对外监听必须通过 HTTPS 反向代理并设置 DNSWATCH_COOKIE_SECURE=1，同时配置 DNSWATCH_ALLOWED_HOSTS；或改为只绑定 127.0.0.1")
         uvicorn.run(create_app(settings), host=args.host, port=args.port, proxy_headers=False)
     elif args.command in {"worker", "scan"}:
-        if sys.platform == "win32":
-            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
         from .service import run_worker
         if args.command == "scan":
             targets = database.list_config("targets")
