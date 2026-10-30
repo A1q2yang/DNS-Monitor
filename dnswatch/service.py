@@ -127,14 +127,18 @@ async def run_worker(db: Database, settings: Settings, *, once: bool = False, sc
     if not db.acquire_worker(owner):
         raise RuntimeError("已有采集 Worker 持有租约，不能重复运行")
 
+    def ensure_lease():
+        if db.heartbeat(owner):
+            return
+        if db.acquire_worker(owner):
+            log.warning("采集 Worker 租约已过期，已重新获取（可能是主机休眠）")
+            return
+        raise RuntimeError("采集 Worker 丢失租约，已有其他 Worker 接管")
+
     async def refresh():
         while True:
             await asyncio.sleep(5)
-            if not db.heartbeat(owner):
-                if db.acquire_worker(owner):
-                    log.warning("采集 Worker 租约已过期，已重新获取（可能是主机休眠）")
-                    continue
-                raise RuntimeError("采集 Worker 丢失租约，已有其他 Worker 接管")
+            ensure_lease()
 
     heartbeat = asyncio.create_task(refresh())
     active_job = None
@@ -146,6 +150,7 @@ async def run_worker(db: Database, settings: Settings, *, once: bool = False, sc
         while True:
             if heartbeat.done():
                 heartbeat.result()
+            ensure_lease()
             if time.monotonic() - last_range_refresh >= 6 * 3600:
                 last_range_refresh = time.monotonic()
                 await refresh_if_due(db, settings)
@@ -158,7 +163,11 @@ async def run_worker(db: Database, settings: Settings, *, once: bool = False, sc
             if schedule and (not once or first_iteration):
                 db.enqueue_due()
             first_iteration = False
-            active_job = db.claim_job(owner=owner)
+            try:
+                active_job = db.claim_job(owner=owner)
+            except RuntimeError:
+                ensure_lease()
+                active_job = db.claim_job(owner=owner)
             if not active_job:
                 if once:
                     return
