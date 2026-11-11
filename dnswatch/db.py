@@ -123,7 +123,8 @@ CREATE TABLE IF NOT EXISTS audit_log (
 );
 CREATE TABLE IF NOT EXISTS users (
  id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
- role TEXT NOT NULL DEFAULT 'admin', created_at TEXT NOT NULL, last_login_at TEXT
+ role TEXT NOT NULL DEFAULT 'admin', enabled INTEGER NOT NULL DEFAULT 1,
+ created_at TEXT NOT NULL, last_login_at TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (
  token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
@@ -200,6 +201,8 @@ class Database:
                     conn.execute(f"ALTER TABLE targets ADD COLUMN {column} {definition}")
             if "revision" not in {row[1] for row in conn.execute("PRAGMA table_info(resolvers)")}:
                 conn.execute("ALTER TABLE resolvers ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+            if "enabled" not in {row[1] for row in conn.execute("PRAGMA table_info(users)")}:
+                conn.execute("ALTER TABLE users ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
 
     def user_count(self) -> int:
         with self.connect() as conn:
@@ -209,7 +212,7 @@ class Database:
         with self.connect() as conn:
             if conn.execute("SELECT count(*) FROM users").fetchone()[0]:
                 return
-            conn.execute("INSERT INTO users(username,password_hash,role,created_at) VALUES(?,?,'admin',?)",
+            conn.execute("INSERT INTO users(username,password_hash,role,enabled,created_at) VALUES(?,?,'admin',1,?)",
                          (username, password_hash, now_utc()))
             self.audit(conn, "user.bootstrap", {"username": username})
 
@@ -217,6 +220,62 @@ class Database:
         with self.connect() as conn:
             row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
             return dict(row) if row else None
+
+    def list_users(self) -> list[dict]:
+        with self.connect() as conn:
+            rows = conn.execute("SELECT id,username,role,enabled,created_at,last_login_at FROM users ORDER BY id").fetchall()
+        return [self.decode(row) for row in rows]
+
+    def user_by_id(self, user_id: int) -> dict | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT id,username,role,enabled,created_at,last_login_at FROM users WHERE id=?", (user_id,)).fetchone()
+        return self.decode(row)
+
+    def create_user(self, username: str, password_hash: str, role: str = "viewer", enabled: bool = True) -> dict:
+        with self.connect() as conn:
+            cursor = conn.execute("INSERT INTO users(username,password_hash,role,enabled,created_at) VALUES(?,?,?,?,?)",
+                                  (username, password_hash, role, 1 if enabled else 0, now_utc()))
+            self.audit(conn, "user.create", {"id": cursor.lastrowid, "username": username, "role": role, "enabled": enabled})
+            user_id = cursor.lastrowid
+        return self.user_by_id(user_id)
+
+    def update_user(self, user_id: int, *, role: str | None = None, enabled: bool | None = None,
+                    password_hash: str | None = None) -> dict | None:
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+            if not row:
+                return None
+            changes = {}
+            if role is not None:
+                changes["role"] = role
+            if enabled is not None:
+                changes["enabled"] = 1 if enabled else 0
+            if password_hash is not None:
+                changes["password_hash"] = password_hash
+            if changes:
+                conn.execute("UPDATE users SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",
+                             [*changes.values(), user_id])
+                if {"role", "enabled", "password_hash"} & set(changes):
+                    conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+                self.audit(conn, "user.update", {"id": user_id, "changes": {k: v for k, v in changes.items() if k != "password_hash"}})
+        return self.user_by_id(user_id)
+
+    def delete_user(self, user_id: int) -> bool:
+        with self.connect() as conn:
+            row = conn.execute("SELECT username FROM users WHERE id=?", (user_id,)).fetchone()
+            if not row:
+                return False
+            conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+            conn.execute("DELETE FROM users WHERE id=?", (user_id,))
+            self.audit(conn, "user.delete", {"id": user_id, "username": row["username"]})
+            return True
+
+    def count_admins(self, exclude_id: int | None = None) -> int:
+        with self.connect() as conn:
+            if exclude_id is None:
+                return conn.execute("SELECT count(*) FROM users WHERE role='admin' AND enabled=1").fetchone()[0]
+            return conn.execute("SELECT count(*) FROM users WHERE role='admin' AND enabled=1 AND id<>?",
+                                (exclude_id,)).fetchone()[0]
 
     def update_password(self, user_id: int, password_hash: str):
         with self.connect() as conn:
@@ -235,7 +294,7 @@ class Database:
     def session_user(self, token_hash: str) -> dict | None:
         stamp = now_utc()
         with self.connect() as conn:
-            row = conn.execute("SELECT s.token_hash,s.csrf,s.expires_at,s.user_id,u.username,u.role FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>?",
+            row = conn.execute("SELECT s.token_hash,s.csrf,s.expires_at,s.user_id,u.username,u.role,u.enabled FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND u.enabled=1",
                                (token_hash, stamp)).fetchone()
             if not row:
                 conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))

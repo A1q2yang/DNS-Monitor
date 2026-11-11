@@ -173,6 +173,51 @@ class PasswordChange(BaseModel):
     new_password: str = Field(min_length=10, max_length=256)
 
 
+class UserCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=3, max_length=64)
+    password: str = Field(min_length=10, max_length=256)
+    role: str = "viewer"
+    enabled: bool = True
+
+    @field_validator("username")
+    @classmethod
+    def username_valid(cls, value: str) -> str:
+        from .security import normalize_username
+        return normalize_username(value)
+
+    @field_validator("role")
+    @classmethod
+    def user_role_valid(cls, value: str) -> str:
+        value = value.strip().lower()
+        if value not in {"admin", "viewer"}:
+            raise ValueError("用户角色必须为 admin 或 viewer")
+        return value
+
+
+class UserUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str | None = None
+    enabled: bool | None = None
+    password: str | None = Field(default=None, min_length=10, max_length=256)
+
+    @field_validator("role")
+    @classmethod
+    def update_role_valid(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip().lower()
+        if value not in {"admin", "viewer"}:
+            raise ValueError("用户角色必须为 admin 或 viewer")
+        return value
+
+    @model_validator(mode="after")
+    def has_change(self) -> "UserUpdate":
+        if self.role is None and self.enabled is None and self.password is None:
+            raise ValueError("至少提供角色、启用状态或新密码中的一项")
+        return self
+
+
 class SmtpSettingsInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: bool = False

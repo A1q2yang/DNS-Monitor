@@ -19,7 +19,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .config import Settings
 from .db import Database, after
 from .models import (BaselineApproval, BaselineBatch, LoginInput, PasswordChange, ResolverInput,
-                     SmtpSettingsInput, TargetInput)
+                     SmtpSettingsInput, TargetInput, UserCreate, UserUpdate)
 from .notify import TEMPLATES, render_email, send_test, test_payload
 from .ranges import MICROSOFT365_SOURCE, refresh_ranges, source_status
 from .security import (hash_password, new_csrf_token, new_session_token, normalize_username,
@@ -119,12 +119,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     return JSONResponse({"detail": "管理接口仅接受 JSON"}, status_code=415)
             public = path in {"/api/auth/login", "/api/auth/session", "/api/health"}
             if service_token_valid(request):
-                request.state.user = {"username": "service", "role": "admin", "service": True}
+                request.state.user = {"id": None, "username": "service", "role": "admin", "service": True}
             else:
                 session = session_from_cookie(request) if path != "/api/health" else None
                 request.state.session = session
                 if session:
-                    request.state.user = {"username": session["username"], "role": session["role"], "service": False}
+                    request.state.user = {"id": session["user_id"], "username": session["username"],
+                                          "role": session["role"], "service": False}
                 elif not public:
                     return JSONResponse({"detail": "请先登录"}, status_code=401, headers={"WWW-Authenticate": "Session"})
                 if session and request.method in {"POST", "PATCH", "PUT", "DELETE"}:
@@ -136,7 +137,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if not session:
                 return RedirectResponse("/login", status_code=303)
             request.state.session = session
-            request.state.user = {"username": session["username"], "role": session["role"], "service": False}
+            request.state.user = {"id": session["user_id"], "username": session["username"],
+                                  "role": session["role"], "service": False}
         elif path == "/login":
             request.state.session = session_from_cookie(request)
         response = await call_next(request)
@@ -188,9 +190,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if database.recent_failures(username, ip, LOGIN_WINDOW_SECONDS) >= LOGIN_MAX_FAILURES:
             raise HTTPException(429, "登录失败次数过多，请 15 分钟后再试", headers={"Retry-After": "900"})
         user = database.find_user(username)
-        valid = verify_password(body.password, user["password_hash"] if user else DUMMY_PASSWORD_HASH)
-        database.record_login_attempt(username, ip, bool(valid and user))
-        if not (valid and user):
+        active = bool(user and user.get("enabled", 1))
+        valid = verify_password(body.password, user["password_hash"] if active else DUMMY_PASSWORD_HASH)
+        database.record_login_attempt(username, ip, bool(valid and active))
+        if not (valid and active):
             raise HTTPException(401, "用户名或密码错误")
         old_token = request.cookies.get(SESSION_COOKIE, "")
         if old_token:
@@ -200,7 +203,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 after(settings.session_hours * 3600),
                                 request.headers.get("user-agent", ""), ip)
         set_session_cookie(response, token)
-        return {"user": {"username": user["username"], "role": user["role"]}, "csrf": csrf}
+        return {"user": {"id": user["id"], "username": user["username"], "role": user["role"]}, "csrf": csrf}
 
     @app.get("/api/auth/session")
     def auth_session(request: Request):
@@ -208,7 +211,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not user:
             raise HTTPException(401, "请先登录")
         session = request.state.session
-        return {"user": {"username": user["username"], "role": user["role"]},
+        return {"user": {"id": user.get("id"), "username": user["username"], "role": user["role"]},
                 "csrf": session["csrf"] if session else None,
                 "service": bool(user.get("service"))}
 
@@ -230,6 +233,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(401, "当前密码不正确")
         database.update_password(user["id"], hash_password(body.new_password))
         database.delete_other_sessions(user["id"], session["token_hash"])
+        return {"ok": True}
+
+    @app.get("/api/users")
+    def users(request: Request):
+        require_admin(request)
+        return {"items": database.list_users()}
+
+    @app.post("/api/users", status_code=201)
+    def add_user(body: UserCreate, request: Request):
+        require_admin(request)
+        return database.create_user(body.username, hash_password(body.password), body.role, body.enabled)
+
+    @app.patch("/api/users/{identifier}")
+    def edit_user(identifier: int, body: UserUpdate, request: Request):
+        require_admin(request)
+        target = database.user_by_id(identifier)
+        if not target:
+            raise HTTPException(404, "用户不存在")
+        if identifier == request.state.user.get("id"):
+            raise HTTPException(409, "不能在用户管理中修改当前登录账号，请使用右上角修改密码")
+        if target["role"] == "admin" and target["enabled"] and (body.role not in {None, "admin"} or body.enabled is False):
+            if database.count_admins(exclude_id=identifier) == 0:
+                raise HTTPException(409, "至少需要保留一个启用的管理员")
+        user = database.update_user(identifier, role=body.role, enabled=body.enabled,
+                                    password_hash=hash_password(body.password) if body.password else None)
+        if not user:
+            raise HTTPException(404, "用户不存在")
+        return user
+
+    @app.delete("/api/users/{identifier}")
+    def remove_user(identifier: int, request: Request):
+        require_admin(request)
+        target = database.user_by_id(identifier)
+        if not target:
+            raise HTTPException(404, "用户不存在")
+        if identifier == request.state.user.get("id"):
+            raise HTTPException(409, "不能删除当前登录账号")
+        if target["role"] == "admin" and target["enabled"] and database.count_admins(exclude_id=identifier) == 0:
+            raise HTTPException(409, "至少需要保留一个启用的管理员")
+        database.delete_user(identifier)
         return {"ok": True}
 
     @app.get("/api/health")
@@ -280,8 +323,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return HTMLResponse(html)
 
     @app.get("/api/ranges")
-    def range_sources(request: Request):
-        require_admin(request)
+    def range_sources():
         return {"sources": source_status(database, settings)}
 
     @app.post("/api/ranges/refresh")
@@ -308,11 +350,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"items": database.list_config("targets")}
 
     @app.post("/api/targets", status_code=201)
-    def add_target(body: TargetInput):
+    def add_target(body: TargetInput, request: Request):
+        require_admin(request)
         return database.create_config("targets", body.model_dump())
 
     @app.patch("/api/targets/{identifier}")
-    def edit_target(identifier: int, changes: dict):
+    def edit_target(identifier: int, changes: dict, request: Request):
+        require_admin(request)
         current = database.get_config("targets", identifier)
         if not current:
             raise HTTPException(404, "监控目标不存在")
@@ -326,13 +370,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return database.update_config("targets", identifier, checked)
 
     @app.delete("/api/targets/{identifier}")
-    def remove_target(identifier: int):
+    def remove_target(identifier: int, request: Request):
+        require_admin(request)
         if not database.archive_config("targets", identifier):
             raise HTTPException(404, "监控目标不存在")
         return {"ok": True}
 
     @app.post("/api/targets/{identifier}/scan", status_code=202)
-    def request_scan(identifier: int):
+    def request_scan(identifier: int, request: Request):
+        require_admin(request)
         if not database.get_config("targets", identifier):
             raise HTTPException(404, "监控目标不存在")
         if not any(r["enabled"] and r["role"] == "monitored" for r in database.list_config("resolvers")):
@@ -359,11 +405,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"items": items}
 
     @app.post("/api/resolvers", status_code=201)
-    def add_resolver(body: ResolverInput):
+    def add_resolver(body: ResolverInput, request: Request):
+        require_admin(request)
         return database.create_config("resolvers", body.model_dump())
 
     @app.patch("/api/resolvers/{identifier}")
-    def edit_resolver(identifier: int, changes: dict):
+    def edit_resolver(identifier: int, changes: dict, request: Request):
+        require_admin(request)
         current = database.get_config("resolvers", identifier)
         if not current:
             raise HTTPException(404, "DNS 配置不存在")
@@ -377,7 +425,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return database.update_config("resolvers", identifier, checked)
 
     @app.delete("/api/resolvers/{identifier}")
-    def remove_resolver(identifier: int):
+    def remove_resolver(identifier: int, request: Request):
+        require_admin(request)
         if not database.archive_config("resolvers", identifier):
             raise HTTPException(404, "DNS 配置不存在")
         return {"ok": True}
@@ -404,7 +453,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"items": database.alerts(status, severity, limit)}
 
     @app.post("/api/alerts/{identifier}/ack")
-    def acknowledge(identifier: int):
+    def acknowledge(identifier: int, request: Request):
+        require_admin(request)
         item = database.acknowledge(identifier)
         if not item:
             raise HTTPException(404, "告警不存在")
@@ -415,7 +465,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"items": database.baselines()}
 
     @app.post("/api/baselines", status_code=201)
-    def approve_baseline(body: BaselineApproval):
+    def approve_baseline(body: BaselineApproval, request: Request):
+        require_admin(request)
         item = database.observation(body.observation_id)
         if not item or body.ip not in item["ips"]:
             raise HTTPException(422, "所选 IP 不属于该次解析记录")
@@ -428,7 +479,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return baseline
 
     @app.post("/api/baselines/batch")
-    def approve_baselines_batch(body: BaselineBatch):
+    def approve_baselines_batch(body: BaselineBatch, request: Request):
+        require_admin(request)
         approved, skipped, details, seen = 0, 0, [], set()
         for identifier in dict.fromkeys(body.observation_ids):
             item = database.observation(identifier)
@@ -459,12 +511,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "observations": len(body.observation_ids), "details": details}
 
     @app.get("/api/baselines/candidates")
-    def baseline_candidates(request: Request):
-        require_admin(request)
+    def baseline_candidates():
         return {"items": database.baseline_candidates()}
 
     @app.delete("/api/baselines/{identifier}")
-    def revoke_baseline(identifier: int):
+    def revoke_baseline(identifier: int, request: Request):
+        require_admin(request)
         if not database.revoke_baseline(identifier):
             raise HTTPException(404, "可信基线不存在")
         return {"ok": True}

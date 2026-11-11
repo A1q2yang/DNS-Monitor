@@ -338,6 +338,51 @@ def test_password_change_invalidates_old_password(settings):
         assert client.post("/api/auth/login", json={"username": "admin", "password": "another-strong-pass-456"}).status_code == 200
 
 
+def test_viewer_account_is_read_only(client, settings, db):
+    created = client.post("/api/users", json={"username": "viewer1", "password": "viewer-pass-123", "role": "viewer"})
+    assert created.status_code == 201
+    assert created.json()["role"] == "viewer" and "password_hash" not in created.json()
+    listed = client.get("/api/users").json()["items"]
+    assert any(user["username"] == "viewer1" and user["enabled"] for user in listed)
+
+    with TestClient(create_app(settings)) as viewer:
+        login = viewer.post("/api/auth/login", json={"username": "viewer1", "password": "viewer-pass-123"})
+        assert login.status_code == 200
+        headers = {"X-CSRF-Token": login.json()["csrf"]}
+        assert viewer.get("/api/dashboard").status_code == 200
+        assert viewer.get("/api/baselines/candidates").status_code == 200
+        assert viewer.get("/api/ranges").status_code == 200
+        assert viewer.get("/api/users").status_code == 403
+        assert viewer.post("/api/targets", json={"domain": "viewer.example"}, headers=headers).status_code == 403
+        assert viewer.post("/api/targets/1/scan", headers=headers).status_code == 403
+        assert viewer.post("/api/alerts/1/ack", headers=headers).status_code == 403
+
+
+def test_user_disable_reset_and_delete(client, settings):
+    client.post("/api/users", json={"username": "operator1", "password": "operator-pass-123", "role": "viewer"})
+    with TestClient(create_app(settings)) as user:
+        login = user.post("/api/auth/login", json={"username": "operator1", "password": "operator-pass-123"})
+        assert login.status_code == 200
+        user_id = next(item["id"] for item in client.get("/api/users").json()["items"] if item["username"] == "operator1")
+        assert client.patch(f"/api/users/{user_id}", json={"enabled": False}).status_code == 200
+        assert user.get("/api/dashboard").status_code == 401
+        assert user.post("/api/auth/login", json={"username": "operator1", "password": "operator-pass-123"}).status_code == 401
+        assert client.patch(f"/api/users/{user_id}", json={"enabled": True, "password": "new-operator-pass-456"}).status_code == 200
+        assert user.post("/api/auth/login", json={"username": "operator1", "password": "operator-pass-123"}).status_code == 401
+        assert user.post("/api/auth/login", json={"username": "operator1", "password": "new-operator-pass-456"}).status_code == 200
+        assert client.delete(f"/api/users/{user_id}").status_code == 200
+        assert not any(item["username"] == "operator1" for item in client.get("/api/users").json()["items"])
+
+
+def test_user_management_validation_and_self_protection(client):
+    assert client.post("/api/users", json={"username": "bad", "password": "short", "role": "viewer"}).status_code == 422
+    assert client.post("/api/users", json={"username": "bad", "password": "long-enough-pass-123", "role": "owner"}).status_code == 422
+    assert client.post("/api/users", json={"username": "admin", "password": "long-enough-pass-123", "role": "viewer"}).status_code == 409
+    me = client.get("/api/auth/session").json()["user"]
+    assert client.patch(f"/api/users/{me['id']}", json={"enabled": False}).status_code == 409
+    assert client.delete(f"/api/users/{me['id']}").status_code == 409
+
+
 def test_manual_baseline_requires_same_config_and_verified_tls(client, db):
     target, resolver = add_target(db), add_resolver(db)
     evidence = result("low")

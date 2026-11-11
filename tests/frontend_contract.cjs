@@ -30,7 +30,8 @@ async function fetchStub(path,options={}){calls.push({path,options});let data={}
  else if(path==='/api/resolvers')data=options.method?JSON.parse(options.body):{items:[resolver,reference]};
  else if(path.startsWith('/api/observations?')){const u=new URL(path,'http://localhost');assert(!u.searchParams.has('target_id')||u.searchParams.get('target_id')!=='','empty target filter');data={items:[observation]};}
  else if(path==='/api/observations/3')data=observation;
- else if(path==='/api/auth/session')data={user:{username:'admin',role:'admin'},csrf:'csrf-test'};
+ else if(path==='/api/auth/session')data={user:{id:1,username:'admin',role:'admin'},csrf:'csrf-test'};
+ else if(path==='/api/users')data={items:[{id:1,username:'admin',role:'admin',enabled:true,created_at:now,last_login_at:now},{id:2,username:'viewer',role:'viewer',enabled:true,created_at:now,last_login_at:null}]};
  else if(path==='/api/notifications/settings')data={settings:{enabled:false,host:'',port:25,security:'starttls',username:'',sender:'',recipients:[],template:'card',min_severity:'low'},templates:{classic:{name:'经典表格',description:'x'},card:{name:'告警卡片',description:'y'},compact:{name:'紧凑摘要',description:'z'}},password_configured:false};
  else if(path==='/api/ranges')data={sources:[{source:'microsoft365',name:'Microsoft 365',url:'https://endpoints.office.com/',count:93,fetched_at:now,stale:false,configured:true}]};
  else if(path.startsWith('/api/alerts?'))data={items:[alert]};
@@ -40,11 +41,16 @@ async function fetchStub(path,options={}){calls.push({path,options});let data={}
  else if(path==='/api/health')data={status:'ok'};
  return{ok:status<400,status,json:async()=>data};}
 const context={document:doc,window:{addEventListener(){}},location:{hash:''},history:{replaceState(){}},sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},fetch:fetchStub,AbortController,URLSearchParams,FormData:FakeFormData,setTimeout(){return 1;},clearTimeout(){},setInterval(){return 1;},queueMicrotask,confirm:()=>true,console};context.globalThis=context;
-vm.createContext(context);vm.runInContext(source.replace(/\}\)\(\);\s*$/,'globalThis.hooks={state,render,refresh,navigate,targetForm,resolverForm,passwordForm,submitForm,renderEvidence,openEvidence,activityChart,alertDetail,strategyDetails,detectionHelp,primaryAction,visibleObservations,approveObservations,infoHelp};})();'),context);
+vm.createContext(context);vm.runInContext(source.replace(/\}\)\(\);\s*$/,'globalThis.hooks={state,render,refresh,navigate,targetForm,resolverForm,passwordForm,userForm,submitForm,renderEvidence,openEvidence,activityChart,alertDetail,strategyDetails,detectionHelp,primaryAction,visibleObservations,approveObservations,infoHelp};})();'),context);
 (async()=>{
  await new Promise(resolve=>setImmediate(resolve));const h=context.hooks;assert(h.state.loaded,'Initial dashboard loads');
- for(const view of ['overview','targets','observations','alerts','baselines','resolvers','settings']){h.state.view=view;await h.refresh();assert(elements.get('view').innerHTML.length>50,view+' renders');}
+ for(const view of ['overview','targets','observations','alerts','baselines','resolvers','settings','users']){h.state.view=view;await h.refresh();assert(elements.get('view').innerHTML.length>50,view+' renders');}
+ h.state.view='settings';await h.refresh();
  assert(elements.get('view').innerHTML.includes('data-form="smtp"'),'SMTP settings form renders');
+ h.state.view='users';await h.refresh();
+ assert(elements.get('view').innerHTML.includes('用户账号')&&elements.get('view').innerHTML.includes('添加用户'),'user management renders');
+ h.userForm();let userForm=getForm('user');userForm.elements.username.value='noc-user';userForm.elements.password.value='strong-password-123';await h.submitForm({target:userForm,preventDefault(){}});assert(calls.some(c=>c.path==='/api/users'&&c.options.method==='POST'&&JSON.parse(c.options.body).username==='noc-user'),'user create submits');
+ h.state.user={id:2,username:'viewer',role:'viewer'};h.state.view='targets';h.render();assert(!elements.get('view').innerHTML.includes('data-action="edit-target"')&&!elements.get('view').innerHTML.includes('data-action="scan"'),'viewer target actions hidden');assert(elements.get('nav-settings').hidden&&elements.get('nav-users').hidden,'viewer admin nav hidden');h.state.user={id:1,username:'admin',role:'admin'};h.state.view='settings';h.render();
  assert(elements.get('view').innerHTML.includes('通知队列'),'notification history panel renders');
  assert(elements.get('view').innerHTML.includes('data-action="detection-help"'),'detection help renders');
  h.state.view='observations';h.state.filters.target_id='';await h.refresh();assert(calls.some(c=>c.path==='/api/observations?limit=100'));assert(elements.get('view').innerHTML.includes('data-action="approve-observations"'),'batch baseline action present');assert(elements.get('view').innerHTML.includes('signal-chip'),'observation signal chips render');
@@ -103,5 +109,5 @@ vm.createContext(context);vm.runInContext(source.replace(/\}\)\(\);\s*$/,'global
  context.fetch=originalFetch;elements.get('evidence').close();
 
  const chart=h.activityChart(dashboard.activity);assert(!chart.includes('T'+now.slice(11,13)),'Hour keys must be converted to display times');assert(chart.includes('观测量'));assert(chart.includes('stroke="#4aab93"'));
- console.log('Frontend source/DOM contract checks passed: session bootstrap, seven views, signal chips, coverage, baseline tabs, alert detail, strategy drawer, SMTP settings, notification history, official ranges, per-IP verdicts, escaping, forms, password form, contextual help, next-step actions, folded fields, filtered approval scope, unsaved SMTP edits, evidence request ordering.');
+ console.log('Frontend source/DOM contract checks passed: session bootstrap, eight views, user management, signal chips, coverage, baseline tabs, alert detail, strategy drawer, SMTP settings, notification history, official ranges, per-IP verdicts, escaping, forms, password form, contextual help, next-step actions, folded fields, filtered approval scope, unsaved SMTP edits, evidence request ordering.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
