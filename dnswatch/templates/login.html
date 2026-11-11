@@ -11,21 +11,13 @@
 </head>
 <body class="auth-page">
   <main class="auth-shell">
-    <section class="auth-brand" aria-label="产品说明">
+    <section class="auth-brand" aria-label="DNS Monitor">
       <span class="brand-mark auth-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M16 3 27 7v9c0 6-5 10-11 13C10 26 5 22 5 16V7Z"/><path d="m11 16 3.5 3.5L22 12"/></svg></span>
-      <div class="eyebrow">DNS SECURITY MONITOR</div>
       <h1>DNS Monitor</h1>
-      <p>企业 DNS 安全监控。解析、TLS 与网页证据联合验证，所有管理操作都需要登录授权。</p>
-      <ul class="auth-points">
-        <li>独立解析参照与污染证据</li>
-        <li>TLS 身份与网页指纹校验</li>
-        <li>告警、基线与邮件通知</li>
-      </ul>
     </section>
     <section class="auth-card" aria-labelledby="login-title">
-      <div class="eyebrow">SECURE ACCESS</div>
-      <h2 id="login-title">登录管理工作台</h2>
-      <p class="auth-hint">连续 5 次失败将锁定 15 分钟。</p>
+      <h2 id="login-title">登录</h2>
+      <!-- 登录限制由错误状态按需反馈；保留显式标签、自动填充和可读错误。 -->
       <form id="login-form" class="auth-form" novalidate>
         <label for="login-username">用户名</label>
         <input id="login-username" name="username" type="text" autocomplete="username" required maxlength="64" autofocus>
@@ -34,7 +26,6 @@
         <p id="login-error" class="auth-error" role="alert" hidden></p>
         <button id="login-submit" class="button button-primary auth-submit" type="submit">登录</button>
       </form>
-      <p class="auth-foot">仅限授权运维人员访问。会话使用 HttpOnly Cookie，退出后立即失效。</p>
     </section>
   </main>
 </body>

@@ -40,7 +40,7 @@ async function fetchStub(path,options={}){calls.push({path,options});let data={}
  else if(path==='/api/health')data={status:'ok'};
  return{ok:status<400,status,json:async()=>data};}
 const context={document:doc,window:{addEventListener(){}},location:{hash:''},history:{replaceState(){}},sessionStorage:{getItem:k=>storage.get(k),setItem:(k,v)=>storage.set(k,v),removeItem:k=>storage.delete(k)},fetch:fetchStub,AbortController,URLSearchParams,FormData:FakeFormData,setTimeout(){return 1;},clearTimeout(){},setInterval(){return 1;},queueMicrotask,confirm:()=>true,console};context.globalThis=context;
-vm.createContext(context);vm.runInContext(source.replace(/\}\)\(\);\s*$/,'globalThis.hooks={state,render,refresh,navigate,targetForm,resolverForm,passwordForm,submitForm,renderEvidence,openEvidence,activityChart,alertDetail,strategyDetails,detectionHelp};})();'),context);
+vm.createContext(context);vm.runInContext(source.replace(/\}\)\(\);\s*$/,'globalThis.hooks={state,render,refresh,navigate,targetForm,resolverForm,passwordForm,submitForm,renderEvidence,openEvidence,activityChart,alertDetail,strategyDetails,detectionHelp,primaryAction,visibleObservations,approveObservations,infoHelp};})();'),context);
 (async()=>{
  await new Promise(resolve=>setImmediate(resolve));const h=context.hooks;assert(h.state.loaded,'Initial dashboard loads');
  for(const view of ['overview','targets','observations','alerts','baselines','resolvers','settings']){h.state.view=view;await h.refresh();assert(elements.get('view').innerHTML.length>50,view+' renders');}
@@ -56,11 +56,52 @@ vm.createContext(context);vm.runInContext(source.replace(/\}\)\(\);\s*$/,'global
  h.alertDetail(5);assert(elements.get('modal-body').innerHTML.includes('恢复要求')&&elements.get('modal-body').innerHTML.includes('邮件通知'),'alert detail renders');elements.get('modal').close();
  h.strategyDetails(1);assert(elements.get('modal-body').innerHTML.includes('正文相似度阈值'),'strategy drawer renders');elements.get('modal').close();
  h.detectionHelp();assert(elements.get('modal-body').innerHTML.includes('DNS 信号'),'detection help renders');elements.get('modal').close();
- h.renderEvidence(observation);const evidence=elements.get('evidence-body').innerHTML;assert(evidence.includes('判定解释'),'evidence explanation renders');assert(evidence.includes('网页特征判定 <span class="badge badge-fail">异常'));assert(evidence.includes('&lt;img src=x onerror=alert(1)&gt;'));assert(!evidence.includes('[object Object]'));assert(evidence.includes('暂不满足批准条件'));assert(!evidence.includes('<img src=x onerror'));
+ h.renderEvidence(observation);const evidence=elements.get('evidence-body').innerHTML;assert(evidence.includes('<summary>判定参数</summary>'),'decision parameters are available on demand');assert(evidence.includes('<summary>证书详情</summary>'),'certificate details are folded');assert(evidence.includes('网页特征判定 <span class="badge badge-fail">异常'));assert(evidence.includes('&lt;img src=x onerror=alert(1)&gt;'));assert(!evidence.includes('[object Object]'));assert(evidence.includes('暂不满足批准条件'));assert(!evidence.includes('<img src=x onerror'));
  h.targetForm(1);assert(elements.get('modal-body').innerHTML.includes('maxlength="2000"'));assert(elements.get('modal-body').innerHTML.includes('name="ip_families"'),'address family setting present');
  let form=getForm('target');form.elements.domain.value='new.example.com';form.elements.expected_text.value='Stable text';await h.submitForm({target:form,preventDefault(){}});assert(calls.some(c=>c.path==='/api/targets/1'&&JSON.parse(c.options.body).expected_text==='Stable text'));
  h.resolverForm(2);form=getForm('resolver');await h.submitForm({target:form,preventDefault(){}});const payload=JSON.parse(calls.filter(c=>c.path==='/api/resolvers/2').at(-1).options.body);assert.equal(payload.port,53);assert.equal(payload.transport,'doh');assert.equal(payload.doh_url,'https://cloudflare-dns.com/dns-query');
  h.passwordForm();form=getForm('password');form.elements.current_password.value='old-password';form.elements.new_password.value='new-password-123';form.elements.confirm_password.value='new-password-123';await h.submitForm({target:form,preventDefault(){}});assert(calls.some(c=>c.path==='/api/auth/password'&&JSON.parse(c.options.body).new_password==='new-password-123'));
+ // Critical behavior under the compact layout: next step, hidden values, filtering and unsaved input.
+ h.state.view='overview';h.state.resolvers=[];h.state.targets=[];
+ assert.equal(h.primaryAction().action,'add-resolver');
+ h.state.resolvers=[resolver];assert.equal(h.primaryAction().action,'add-target');
+ h.state.targets=[target];h.state.dashboard.worker.online=false;assert.equal(h.primaryAction().action,'help');
+ h.state.dashboard.worker.online=true;assert.equal(h.primaryAction().action,'view-targets');
+ h.state.view='targets';h.targetForm(1);
+ const compactForm=elements.get('modal-body').innerHTML;
+ assert(compactForm.includes('<summary>网页特征（可选）</summary>'));
+ assert(compactForm.includes('<summary>高级检测设置</summary>'));
+ assert(!compactForm.includes('<details class="form-group" open'),'advanced fields start folded');
+ assert(compactForm.includes('name="strict_assets" checked'),'collapsed policy preserves default value');
+ assert(compactForm.includes('aria-describedby="field-domain-requirement"'),'requirements are associated with input');
+ h.passwordForm();assert(elements.get('modal-body').innerHTML.includes('minlength="10"'),'password minimum uses valid HTML constraint');elements.get('modal').close();
+ const helper=h.infoHelp('示例','<script>unsafe</script>');
+ assert(helper.includes('aria-expanded="false"')&&helper.includes('role="tooltip" hidden'));
+ assert(helper.includes('&lt;script&gt;unsafe&lt;/script&gt;'));
+ const hidden={...observation,id:4,signals:{content:{status:'pass'}}};
+ h.state.view='observations';h.state.observations=[observation,hidden];h.state.filters.signal='content_fail';
+ assert.deepEqual(Array.from(h.visibleObservations(),o=>o.id),[3]);
+ await h.approveObservations(new Element());
+ assert.deepEqual(JSON.parse(calls.filter(c=>c.path==='/api/baselines/batch').at(-1).options.body).observation_ids,[3]);
+ h.state.view='settings';h.state.smtpDirty=true;
+ const callCount=calls.length,oldMarkup=elements.get('view').innerHTML;
+ await h.refresh(true);assert.equal(calls.length,callCount,'polling pauses while settings are being edited');
+ assert.equal(elements.get('view').innerHTML,oldMarkup,'unsaved form is preserved');h.state.smtpDirty=false;
+ for(const view of ['overview','targets','observations','alerts','baselines','resolvers','settings']){
+  h.state.view=view;h.render();const markup=elements.get('view').innerHTML;
+  assert(!markup.includes('class="section-note"')&&!markup.includes('class="learning-banner"'),'no permanent teaching banners');
+ }
+ assert(!html.includes('page-description')&&!html.includes('page-eyebrow'),'page chrome omits redundant descriptions');
+ const originalFetch=context.fetch,pendingEvidence=new Map();
+ context.fetch=path=>new Promise(resolve=>pendingEvidence.set(path,resolve));
+ const firstEvidence=h.openEvidence(11),secondEvidence=h.openEvidence(12);
+ const reply=domain=>({ok:true,status:200,json:async()=>({domain,ips:[],dns:{},result:{}})});
+ pendingEvidence.get('/api/observations/12')(reply('second.example'));
+ await secondEvidence;assert.equal(h.state.evidence.domain,'second.example');
+ pendingEvidence.get('/api/observations/11')(reply('first.example'));
+ await firstEvidence;assert.equal(h.state.evidence.domain,'second.example','late response cannot replace current evidence');
+ context.fetch=originalFetch;elements.get('evidence').close();
+
  const chart=h.activityChart(dashboard.activity);assert(!chart.includes('T'+now.slice(11,13)),'Hour keys must be converted to display times');assert(chart.includes('观测量'));assert(chart.includes('stroke="#4aab93"'));
- console.log('Frontend source/DOM contract checks passed: session bootstrap, seven views, signal chips, coverage, baseline tabs, alert detail, strategy drawer, SMTP settings, notification history, official ranges, per-IP verdicts, escaping, forms, password form.');
+ console.log('Frontend source/DOM contract checks passed: session bootstrap, seven views, signal chips, coverage, baseline tabs, alert detail, strategy drawer, SMTP settings, notification history, official ranges, per-IP verdicts, escaping, forms, password form, contextual help, next-step actions, folded fields, filtered approval scope, unsaved SMTP edits, evidence request ordering.');
 })().catch(error=>{console.error(error);process.exitCode=1;});
