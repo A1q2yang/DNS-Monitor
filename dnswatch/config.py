@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 
+from .incidents import DEFAULT_CONFIRMATIONS
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -13,7 +15,7 @@ class Settings:
     timeout: float = 5.0
     concurrency: int = 8
     learning_days: int = 30
-    confirmation_count: int = 2
+    confirmation_count: int = DEFAULT_CONFIRMATIONS
     baseline_days: int = 90
     max_response_bytes: int = 262144
     admin_username: str = "admin"

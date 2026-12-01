@@ -11,6 +11,9 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from .incidents import ALERT_RANK, DEFAULT_CONFIRMATIONS, advance_alert
+from .security import hash_password, verify_password
+
 
 def now_utc() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -157,7 +160,6 @@ CREATE TABLE IF NOT EXISTS official_ranges (
  source TEXT PRIMARY KEY, cidrs TEXT NOT NULL, fetched_at TEXT NOT NULL,
  version TEXT NOT NULL DEFAULT ''
 );
-PRAGMA user_version=1;
 """
 
 
@@ -182,9 +184,11 @@ class Database:
         with self.connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version > 1:
+            if version > 2:
                 raise RuntimeError("数据库版本高于此程序版本，请升级程序")
             conn.executescript(SCHEMA)
+            conn.execute("BEGIN IMMEDIATE")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
             # Development databases created before newer detection settings are upgraded.
             target_columns = {
                 "revision": "INTEGER NOT NULL DEFAULT 0",
@@ -203,6 +207,70 @@ class Database:
                 conn.execute("ALTER TABLE resolvers ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
             if "enabled" not in {row[1] for row in conn.execute("PRAGMA table_info(users)")}:
                 conn.execute("ALTER TABLE users ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1")
+            if version < 2:
+                self._migrate_alert_evidence(conn)
+                conn.execute("PRAGMA user_version=2")
+
+    @staticmethod
+    def _migrate_alert_evidence(conn):
+        fields = {
+            "trigger_observation_id": "INTEGER REFERENCES observations(id)",
+            "peak_observation_id": "INTEGER REFERENCES observations(id)",
+            "recovery_observation_id": "INTEGER REFERENCES observations(id)",
+            "resolved_at": "TEXT",
+            "resolution": "TEXT",
+            "acknowledged_at": "TEXT",
+            "acknowledged_by": "TEXT",
+        }
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(alerts)")}
+        for name, declaration in fields.items():
+            if name not in existing:
+                conn.execute(f"ALTER TABLE alerts ADD COLUMN {name} {declaration}")
+
+        # Earlier releases replaced the peak evidence with the recovery sample.
+        # Recover a peak only when the incident window, severity and reasons agree.
+        alerts = conn.execute(
+            "SELECT a.*,o.severity AS linked_level FROM alerts a "
+            "LEFT JOIN observations o ON o.id=a.observation_id "
+            "WHERE a.peak_observation_id IS NULL AND a.resolution IS NULL"
+        ).fetchall()
+        for alert in alerts:
+            pair = (alert["target_id"], alert["resolver_id"])
+            recovered = alert["status"] == "resolved" and alert["linked_level"] == "normal"
+            recovery = alert["observation_id"] if recovered else None
+            peak = alert["observation_id"] if alert["linked_level"] == alert["severity"] else None
+            if recovered:
+                match = conn.execute(
+                    "SELECT id FROM observations WHERE target_id=? AND resolver_id=? "
+                    "AND checked_at>=? AND id<? AND severity=? AND reasons=? "
+                    "ORDER BY id DESC LIMIT 1",
+                    (*pair, alert["first_seen"], recovery, alert["severity"], alert["reasons"]),
+                ).fetchone()
+                if match:
+                    peak = match["id"]
+            trigger = conn.execute(
+                "SELECT id FROM observations WHERE target_id=? AND resolver_id=? AND checked_at=? "
+                "AND severity IN ('low','medium','high','fault') AND id<=? ORDER BY id LIMIT 1",
+                (*pair, alert["first_seen"], recovery or peak or alert["observation_id"]),
+            ).fetchone()
+            acknowledgement = None
+            if alert["status"] == "acknowledged":
+                acknowledgement = conn.execute(
+                    "SELECT created_at FROM audit_log WHERE action='alert.acknowledged' "
+                    "AND json_extract(details,'$.id')=? ORDER BY id DESC LIMIT 1",
+                    (alert["id"],),
+                ).fetchone()
+            resolution = "recovered" if recovered else "archived" if alert["status"] == "resolved" else None
+            conn.execute(
+                "UPDATE alerts SET trigger_observation_id=?,peak_observation_id=?,"
+                "recovery_observation_id=?,resolved_at=?,resolution=?,acknowledged_at=?,"
+                "observation_id=coalesce(?,observation_id) WHERE id=?",
+                (trigger["id"] if trigger else None, peak, recovery,
+                 alert["last_seen"] if recovered else None, resolution,
+                 acknowledgement["created_at"] if acknowledgement else None, peak, alert["id"]),
+            )
+        # The previous email filter gave medium and fault the same priority.
+        conn.execute("UPDATE smtp_settings SET min_severity='fault' WHERE min_severity='medium'")
 
     def user_count(self) -> int:
         with self.connect() as conn:
@@ -239,48 +307,68 @@ class Database:
             user_id = cursor.lastrowid
         return self.user_by_id(user_id)
 
+    @staticmethod
+    def _require_other_admin(conn, user_id: int):
+        if conn.execute(
+            "SELECT 1 FROM users WHERE role='admin' AND enabled=1 AND id<>? LIMIT 1",
+            (user_id,),
+        ).fetchone() is None:
+            raise ValueError("至少需要保留一个启用的管理员")
+
     def update_user(self, user_id: int, *, role: str | None = None, enabled: bool | None = None,
-                    password_hash: str | None = None) -> dict | None:
+                    password: str | None = None) -> dict | None:
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
             if not row:
                 return None
             changes = {}
-            if role is not None:
+            if role is not None and role != row["role"]:
                 changes["role"] = role
-            if enabled is not None:
-                changes["enabled"] = 1 if enabled else 0
-            if password_hash is not None:
-                changes["password_hash"] = password_hash
+            if enabled is not None and enabled != bool(row["enabled"]):
+                changes["enabled"] = int(enabled)
+            if password is not None and not verify_password(password, row["password_hash"]):
+                changes["password_hash"] = hash_password(password)
             if changes:
-                conn.execute("UPDATE users SET " + ",".join(f"{key}=?" for key in changes) + " WHERE id=?",
-                             [*changes.values(), user_id])
-                if {"role", "enabled", "password_hash"} & set(changes):
-                    conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
-                self.audit(conn, "user.update", {"id": user_id, "changes": {k: v for k, v in changes.items() if k != "password_hash"}})
+                if row["role"] == "admin" and row["enabled"] and (
+                    changes.get("role", "admin") != "admin" or changes.get("enabled") == 0
+                ):
+                    self._require_other_admin(conn, user_id)
+                assignments = ", ".join(f"{key}=?" for key in changes)
+                conn.execute(f"UPDATE users SET {assignments} WHERE id=?", [*changes.values(), user_id])
+                conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+                audited = {key: value for key, value in changes.items() if key != "password_hash"}
+                self.audit(conn, "user.update", {
+                    "id": user_id, "changes": audited, "password_reset": "password_hash" in changes,
+                })
         return self.user_by_id(user_id)
 
     def delete_user(self, user_id: int) -> bool:
         with self.connect() as conn:
-            row = conn.execute("SELECT username FROM users WHERE id=?", (user_id,)).fetchone()
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT username,role,enabled FROM users WHERE id=?", (user_id,)).fetchone()
             if not row:
                 return False
+            if row["role"] == "admin" and row["enabled"]:
+                self._require_other_admin(conn, user_id)
             conn.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
             conn.execute("DELETE FROM users WHERE id=?", (user_id,))
             self.audit(conn, "user.delete", {"id": user_id, "username": row["username"]})
             return True
 
-    def count_admins(self, exclude_id: int | None = None) -> int:
+    def update_password(self, user_id: int, previous_hash: str, new_hash: str, keep_token_hash: str) -> bool:
         with self.connect() as conn:
-            if exclude_id is None:
-                return conn.execute("SELECT count(*) FROM users WHERE role='admin' AND enabled=1").fetchone()[0]
-            return conn.execute("SELECT count(*) FROM users WHERE role='admin' AND enabled=1 AND id<>?",
-                                (exclude_id,)).fetchone()[0]
-
-    def update_password(self, user_id: int, password_hash: str):
-        with self.connect() as conn:
-            conn.execute("UPDATE users SET password_hash=? WHERE id=?", (password_hash, user_id))
+            conn.execute("BEGIN IMMEDIATE")
+            updated = conn.execute(
+                "UPDATE users SET password_hash=? WHERE id=? AND password_hash=? AND enabled=1 "
+                "AND EXISTS(SELECT 1 FROM sessions WHERE user_id=? AND token_hash=? AND expires_at>?)",
+                (new_hash, user_id, previous_hash, user_id, keep_token_hash, now_utc()),
+            ).rowcount
+            if not updated:
+                return False
+            conn.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", (user_id, keep_token_hash))
             self.audit(conn, "user.password", {"id": user_id})
+            return True
 
     def create_session(self, user_id: int, token_hash: str, csrf: str, expires_at: str,
                        user_agent: str = "", ip: str = ""):
@@ -306,9 +394,6 @@ class Database:
         with self.connect() as conn:
             conn.execute("DELETE FROM sessions WHERE token_hash=?", (token_hash,))
 
-    def delete_other_sessions(self, user_id: int, keep_token_hash: str):
-        with self.connect() as conn:
-            conn.execute("DELETE FROM sessions WHERE user_id=? AND token_hash<>?", (user_id, keep_token_hash))
 
     def record_login_attempt(self, username: str, ip: str, success: bool):
         with self.connect() as conn:
@@ -370,10 +455,12 @@ class Database:
         with self.connect() as conn:
             return [self.decode(row) for row in conn.execute(f"SELECT * FROM {table} WHERE archived=0 ORDER BY id")]
 
-    def get_config(self, table: str, identifier: int) -> dict | None:
+    def get_config(self, table: str, identifier: int, *, connection=None) -> dict | None:
         assert table in {"targets", "resolvers"}
+        if connection is not None:
+            return self.decode(connection.execute(f"SELECT * FROM {table} WHERE id=? AND archived=0", (identifier,)).fetchone())
         with self.connect() as conn:
-            return self.decode(conn.execute(f"SELECT * FROM {table} WHERE id=? AND archived=0", (identifier,)).fetchone())
+            return self.get_config(table, identifier, connection=conn)
 
     def create_config(self, table: str, data: dict) -> dict:
         assert table in {"targets", "resolvers"}
@@ -419,7 +506,11 @@ class Database:
             conn.execute(f"UPDATE baselines SET revoked=1 WHERE {column}=?", (identifier,))
             if table == "resolvers":
                 conn.execute("UPDATE baselines SET revoked=1 WHERE source='reference_verified'")
-            conn.execute(f"UPDATE alerts SET status='resolved' WHERE {column}=? AND status!='resolved'", (identifier,))
+            conn.execute(
+                f"UPDATE alerts SET status='resolved',resolution='archived',resolved_at=? "
+                f"WHERE {column}=? AND status!='resolved'",
+                (now_utc(), identifier),
+            )
             if table == "targets":
                 conn.execute("UPDATE jobs SET status='failed',finished_at=?,error='目标已归档' WHERE target_id=? AND status='queued'", (now_utc(), identifier))
             self.audit(conn, f"{table}.archive", {"id": identifier})
@@ -500,23 +591,49 @@ class Database:
         with self.connect() as conn:
             return [self.decode(row) for row in conn.execute("SELECT b.*,t.domain,r.name AS resolver_name FROM baselines b JOIN targets t ON t.id=b.target_id JOIN resolvers r ON r.id=b.resolver_id WHERE " + " AND ".join(where) + " ORDER BY b.id DESC", args)]
 
-    def add_baseline(self, observation: dict, ip: str, source: str, days: int, owner: str | None = None) -> dict | None:
+    def add_baseline(self, observation: dict, ip: str, source: str, days: int, owner: str | None = None,
+                     *, connection=None) -> dict | None:
+        if connection is None:
+            with self.connect() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                return self.add_baseline(observation, ip, source, days, owner, connection=conn)
         endpoint = next((e for e in observation["endpoints"] if e["ip"] == ip), {})
         content = endpoint.get("content", {})
         # Store bounded evidence features, never an unbounded HTML document.
         stamp = now_utc()
+        conn = connection
+        self.ensure_owner(conn, owner)
+        if not self.config_matches(conn, observation):
+            return None
+        current = conn.execute("SELECT * FROM baselines WHERE target_id=? AND resolver_id=? AND ip=? AND revoked=0 AND expires_at>?", (observation["target_id"], observation["resolver_id"], ip, stamp)).fetchone()
+        if current and source == "reference_verified":
+            return self.decode(current)
+        conn.execute("INSERT INTO baselines(target_id,resolver_id,ip,source,content,created_at,expires_at,observation_id) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(target_id,resolver_id,ip) WHERE revoked=0 DO UPDATE SET source=excluded.source,content=excluded.content,created_at=excluded.created_at,expires_at=excluded.expires_at,observation_id=excluded.observation_id", (observation["target_id"], observation["resolver_id"], ip, source, dump(content), stamp, after(days * 86400, stamp), observation["id"]))
+        self.audit(conn, "baseline.approve", {"observation_id": observation["id"], "ip": ip, "source": source, "days": days})
+        result = self.decode(conn.execute("SELECT * FROM baselines WHERE target_id=? AND resolver_id=? AND ip=? AND revoked=0", (observation["target_id"], observation["resolver_id"], ip)).fetchone())
+        return result
+
+    def revoke_selection(self, identifiers: list[int]) -> int:
+        # Confirm the exact IDs in one active domain/DNS group before changing any of them.
+        ids = set(identifiers)
+        if not ids:
+            return 0
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            self.ensure_owner(conn, owner)
-            if not self.config_matches(conn, observation):
-                return None
-            current = conn.execute("SELECT * FROM baselines WHERE target_id=? AND resolver_id=? AND ip=? AND revoked=0 AND expires_at>?", (observation["target_id"], observation["resolver_id"], ip, stamp)).fetchone()
-            if current and source == "reference_verified":
-                return self.decode(current)
-            conn.execute("INSERT INTO baselines(target_id,resolver_id,ip,source,content,created_at,expires_at,observation_id) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(target_id,resolver_id,ip) WHERE revoked=0 DO UPDATE SET source=excluded.source,content=excluded.content,created_at=excluded.created_at,expires_at=excluded.expires_at,observation_id=excluded.observation_id", (observation["target_id"], observation["resolver_id"], ip, source, dump(content), stamp, after(days * 86400, stamp), observation["id"]))
-            self.audit(conn, "baseline.approve", {"observation_id": observation["id"], "ip": ip, "source": source, "days": days})
-            result = self.decode(conn.execute("SELECT * FROM baselines WHERE target_id=? AND resolver_id=? AND ip=? AND revoked=0", (observation["target_id"], observation["resolver_id"], ip)).fetchone())
-        return result
+            group = conn.execute("SELECT target_id,resolver_id FROM baselines WHERE id=?", (identifiers[0],)).fetchone()
+            if not group:
+                return 0
+            active = {row["id"] for row in conn.execute(
+                "SELECT id FROM baselines WHERE target_id=? AND resolver_id=? AND revoked=0 AND expires_at>?",
+                (*group, now_utc()),
+            )}
+            if not ids.issubset(active):
+                return 0
+            conn.executemany("UPDATE baselines SET revoked=1 WHERE id=?", [(identifier,) for identifier in ids])
+            conn.execute("UPDATE targets SET revision=revision+1 WHERE id=?", (group["target_id"],))
+            for identifier in sorted(ids):
+                self.audit(conn, "baseline.revoke", {"id": identifier})
+            return len(ids)
 
     def revoke_baseline(self, identifier: int) -> bool:
         with self.connect() as conn:
@@ -528,7 +645,7 @@ class Database:
                 self.audit(conn, "baseline.revoke", {"id": identifier})
             return bool(changed)
 
-    def save_observation(self, target: dict, resolver: dict, dns: dict, references: list, endpoints: list, result: dict, confirmations: int = 2, owner: str | None = None) -> dict:
+    def save_observation(self, target: dict, resolver: dict, dns: dict, references: list, endpoints: list, result: dict, confirmations: int = DEFAULT_CONFIRMATIONS, owner: str | None = None) -> dict:
         stamp = dns.get("checked_at") or now_utc()
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -543,65 +660,82 @@ class Database:
         return self.observation(observation_id)
 
     def _update_alert(self, conn, target, resolver, result, dns, observation_id, stamp, confirmations):
-        target_id, resolver_id, severity = target["id"], resolver["id"], result["severity"]
-        existing = conn.execute("SELECT * FROM alerts WHERE target_id=? AND resolver_id=? AND status!='resolved'", (target_id, resolver_id)).fetchone()
-        if severity == "normal":
-            if existing:
-                refs = result.get("signals", {}).get("dns", {}).get("reference_count", 0)
-                if existing["severity"] == "high" and refs < 2:
-                    conn.execute("DELETE FROM streaks WHERE target_id=? AND resolver_id=?", (target_id, resolver_id))
-                    return
-                streak = conn.execute("SELECT * FROM streaks WHERE target_id=? AND resolver_id=?", (target_id, resolver_id)).fetchone()
-                count = streak["count"] + 1 if streak and streak["signature"] == "recovery" else 1
-                conn.execute("INSERT INTO streaks(target_id,resolver_id,signature,count) VALUES(?,?,'recovery',?) ON CONFLICT(target_id,resolver_id) DO UPDATE SET signature='recovery',count=excluded.count", (target_id, resolver_id, count))
-                if count < confirmations:
-                    return
-                conn.execute("UPDATE alerts SET status='resolved',last_seen=?,observation_id=? WHERE id=?", (stamp, observation_id, existing["id"]))
-                self.audit(conn, "alert.recovered", {"id": existing["id"], "observation_id": observation_id})
-            conn.execute("DELETE FROM streaks WHERE target_id=? AND resolver_id=?", (target_id, resolver_id))
-            return
-        if severity == "unknown":
-            # Incomplete verification never resolves an existing security event.
-            conn.execute("DELETE FROM streaks WHERE target_id=? AND resolver_id=?", (target_id, resolver_id))
-            return
+        pair = (target["id"], resolver["id"])
+        severity = result["severity"]
+        existing = conn.execute(
+            "SELECT * FROM alerts WHERE target_id=? AND resolver_id=? AND status!='resolved'", pair,
+        ).fetchone()
+        streak = conn.execute("SELECT * FROM streaks WHERE target_id=? AND resolver_id=?", pair).fetchone()
         signals = result.get("signals", {})
-        signature = dump({"severity": severity, "category": result["category"], "signals": {key: value.get("status") for key, value in signals.items() if isinstance(value, dict)}})
-        streak = conn.execute("SELECT * FROM streaks WHERE target_id=? AND resolver_id=?", (target_id, resolver_id)).fetchone()
-        count = streak["count"] + 1 if streak and streak["signature"] == signature else 1
-        conn.execute("INSERT INTO streaks(target_id,resolver_id,signature,count) VALUES(?,?,?,?) ON CONFLICT(target_id,resolver_id) DO UPDATE SET signature=excluded.signature,count=excluded.count", (target_id, resolver_id, signature, count))
-        if severity != "high" and count < confirmations:
+        cause = result.get("reason_codes")
+        signature = dump({
+            "severity": severity, "category": result["category"],
+            "cause": cause[0] if cause else {k: v.get("status") for k, v in signals.items() if isinstance(v, dict)},
+        })
+        transition = advance_alert(
+            severity, signature, streak["signature"] if streak else None, streak["count"] if streak else 0,
+            existing["severity"] if existing else None, signals.get("dns", {}).get("reference_count", 0),
+            confirmations,
+        )
+        if transition.signature:
+            conn.execute(
+                "INSERT INTO streaks(target_id,resolver_id,signature,count) VALUES(?,?,?,?) "
+                "ON CONFLICT(target_id,resolver_id) DO UPDATE SET signature=excluded.signature,count=excluded.count",
+                (*pair, transition.signature, transition.count),
+            )
+        elif streak:
+            conn.execute("DELETE FROM streaks WHERE target_id=? AND resolver_id=?", pair)
+
+        if transition.action == "wait":
             return
-        if existing:
-            rank = {"low": 1, "fault": 2, "medium": 3, "high": 4}
-            # An incident's severity is its peak; weaker evidence cannot downgrade it.
-            higher = rank.get(severity, 0) > rank.get(existing["severity"], 0)
-            event_severity = severity if higher else existing["severity"]
-            status = "open" if higher else existing["status"]
-            same_or_higher = rank.get(severity, 0) >= rank.get(existing["severity"], 0)
-            event_reasons = dump(result["reasons"]) if same_or_higher else existing["reasons"]
-            event_observation = observation_id if same_or_higher else existing["observation_id"]
-            conn.execute("UPDATE alerts SET severity=?,status=?,reasons=?,last_seen=?,occurrences=occurrences+1,observation_id=? WHERE id=?", (event_severity, status, event_reasons, stamp, event_observation, existing["id"]))
-            if higher:
-                self.audit(conn, "alert.escalated", {"id": existing["id"], "severity": severity})
-                self.enqueue_notification(conn, existing["id"], "escalated", severity, {
-                    "alert_id": existing["id"], "target_id": target["id"], "domain": target["domain"],
-                    "resolver": resolver["name"], "severity": severity, "category": result["category"],
-                    "reasons": result["reasons"], "ips": dns.get("ips", []), "first_seen": existing["first_seen"],
-                    "last_seen": stamp, "occurrences": count, "observation_id": observation_id,
-                })
+        if transition.action == "recover":
+            conn.execute(
+                "UPDATE alerts SET status='resolved',resolution='recovered',resolved_at=?,"
+                "recovery_observation_id=? WHERE id=?", (stamp, observation_id, existing["id"]),
+            )
+            self.audit(conn, "alert.recovered", {"id": existing["id"], "observation_id": observation_id})
+            return
+
+        if transition.action == "open":
+            occurrences = transition.count
+            cursor = conn.execute(
+                "INSERT INTO alerts(target_id,resolver_id,domain,resolver_name,severity,status,reasons,"
+                "first_seen,last_seen,occurrences,observation_id,trigger_observation_id,peak_observation_id) "
+                "VALUES(?,?,?,?,?,'open',?,?,?,?,?,?,?)",
+                (*pair, target["domain"], resolver["name"], severity, dump(result["reasons"]),
+                 stamp, stamp, occurrences, observation_id, observation_id, observation_id),
+            )
+            alert_id, first_seen, notification = cursor.lastrowid, stamp, "opened"
         else:
-            cursor = conn.execute("INSERT INTO alerts(target_id,resolver_id,domain,resolver_name,severity,status,reasons,first_seen,last_seen,occurrences,observation_id) VALUES(?,?,?,?,?,'open',?,?,?,?,?)", (target_id, resolver_id, target["domain"], resolver["name"], severity, dump(result["reasons"]), stamp, stamp, count, observation_id))
-            self.audit(conn, "alert.opened", {"id": cursor.lastrowid, "severity": severity})
-            self.enqueue_notification(conn, cursor.lastrowid, "opened", severity, {
-                "alert_id": cursor.lastrowid, "target_id": target["id"], "domain": target["domain"],
+            alert_id, first_seen = existing["id"], existing["first_seen"]
+            occurrences = existing["occurrences"] + 1
+            higher = transition.action == "escalate"
+            peak = ALERT_RANK[severity] >= ALERT_RANK[existing["severity"]]
+            peak_observation = observation_id if peak else existing["peak_observation_id"]
+            conn.execute(
+                "UPDATE alerts SET severity=?,status=?,reasons=?,last_seen=?,occurrences=?,"
+                "observation_id=?,peak_observation_id=?,acknowledged_at=?,acknowledged_by=? WHERE id=?",
+                (severity if higher else existing["severity"], "open" if higher else existing["status"],
+                 dump(result["reasons"]) if peak else existing["reasons"], stamp, occurrences,
+                 peak_observation or existing["observation_id"], peak_observation,
+                 None if higher else existing["acknowledged_at"], None if higher else existing["acknowledged_by"],
+                 alert_id),
+            )
+            notification = "escalated" if higher else None
+        if notification:
+            self.audit(conn, f"alert.{notification}", {"id": alert_id, "severity": severity})
+            self.enqueue_notification(conn, alert_id, notification, severity, {
+                "alert_id": alert_id, "target_id": target["id"], "domain": target["domain"],
                 "resolver": resolver["name"], "severity": severity, "category": result["category"],
-                "reasons": result["reasons"], "ips": dns.get("ips", []), "first_seen": stamp,
-                "last_seen": stamp, "occurrences": count, "observation_id": observation_id,
+                "reasons": result["reasons"], "ips": dns.get("ips", []), "first_seen": first_seen,
+                "last_seen": stamp, "occurrences": occurrences, "observation_id": observation_id,
             })
 
-    def observation(self, identifier: int) -> dict | None:
+    def observation(self, identifier: int, *, connection=None) -> dict | None:
+        if connection is not None:
+            return self.decode(connection.execute("SELECT * FROM observations WHERE id=?", (identifier,)).fetchone())
         with self.connect() as conn:
-            return self.decode(conn.execute("SELECT * FROM observations WHERE id=?", (identifier,)).fetchone())
+            return self.observation(identifier, connection=conn)
 
     def observations(self, target_id=None, severity=None, limit=100, offset=0) -> list[dict]:
         where, args = [], []
@@ -628,12 +762,22 @@ class Database:
         These records are evidence only and never establish IP trust.
         """
         with self.connect() as conn:
-            rows = conn.execute("SELECT endpoints FROM observations WHERE target_id=? AND resolver_id=? ORDER BY id DESC LIMIT ?",
-                                (target_id, resolver_id, limit)).fetchall()
+            rows = conn.execute(
+                "SELECT endpoints,result FROM observations WHERE target_id=? AND resolver_id=? "
+                "AND status='ok' AND severity='normal' ORDER BY checked_at DESC,id DESC LIMIT ?",
+                (target_id, resolver_id, limit),
+            ).fetchall()
+            rows = [
+                row for row in rows if self.config_matches(conn, {
+                    "target_id": target_id, "resolver_id": resolver_id, "result": json.loads(row["result"]),
+                })
+            ]
         items, seen = [], set()
         for row in rows:
             for endpoint in json.loads(row["endpoints"] or "[]"):
                 content = endpoint.get("content") or {}
+                if endpoint.get("tls", {}).get("status") != "pass" or content.get("status") != "pass":
+                    continue
                 fingerprint = content.get("fingerprint")
                 if not isinstance(fingerprint, dict):
                     continue
@@ -648,8 +792,11 @@ class Database:
                     return items
         return items
 
-    def alerts(self, status=None, severity=None, limit=100) -> list[dict]:
+    def alerts(self, status=None, severity=None, limit=100, *, confirmations=DEFAULT_CONFIRMATIONS) -> list[dict]:
         where, args = [], []
+        if status == "unresolved":
+            where.append("a.status!='resolved'")
+            status = None
         for column, value in (("a.status", status), ("a.severity", severity)):
             if value:
                 where.append(f"{column}=?")
@@ -659,9 +806,14 @@ class Database:
                  "(SELECT n.status FROM notifications n WHERE n.alert_id=a.id ORDER BY n.id DESC LIMIT 1) AS notification_status, "
                  "(SELECT n.attempts FROM notifications n WHERE n.alert_id=a.id ORDER BY n.id DESC LIMIT 1) AS notification_attempts, "
                  "(SELECT n.last_error FROM notifications n WHERE n.alert_id=a.id ORDER BY n.id DESC LIMIT 1) AS notification_error, "
-                 "o.result AS observation_result FROM alerts a "
-                 "LEFT JOIN streaks s ON s.target_id=a.target_id AND s.resolver_id=a.resolver_id "
-                 "LEFT JOIN observations o ON o.id=a.observation_id" + clause +
+                 "o.result AS observation_result, latest.severity AS latest_severity, "
+                 "latest.id AS latest_observation_id, latest.checked_at AS latest_checked_at FROM alerts a "
+                 "LEFT JOIN streaks s ON s.target_id=a.target_id AND s.resolver_id=a.resolver_id AND a.status!='resolved' "
+                 "LEFT JOIN observations o ON o.id=a.peak_observation_id "
+                 "LEFT JOIN observations latest ON latest.id=CASE WHEN a.status='resolved' "
+                 "THEN coalesce(a.recovery_observation_id,a.peak_observation_id) ELSE "
+                 "(SELECT id FROM observations WHERE target_id=a.target_id AND resolver_id=a.resolver_id "
+                 "ORDER BY checked_at DESC,id DESC LIMIT 1) END" + clause +
                  " ORDER BY a.last_seen DESC,a.id DESC LIMIT ?")
         with self.connect() as conn:
             rows = conn.execute(query, [*args, limit]).fetchall()
@@ -670,18 +822,40 @@ class Database:
             item = self.decode(row)
             observation_result = item.pop("observation_result", None)
             item.update(summarize_result(json.loads(observation_result) if observation_result else None))
+            progress = item["streak_count"] if item["streak_signature"] == "recovery" else 0
+            if item["status"] == "resolved":
+                monitor_state = item["resolution"] or "recovered"
+            elif progress:
+                monitor_state = "recovering"
+            elif item["latest_severity"] in (None, "normal", "unknown"):
+                monitor_state = "unverified"
+            else:
+                monitor_state = "active"
+            item["monitoring_state"] = monitor_state
+            item["recovery_progress"] = {"count": progress, "required": confirmations}
             items.append(item)
         return items
 
-    def acknowledge(self, identifier: int) -> dict | None:
+    def acknowledge(self, identifier: int, *, actor: str | None = None,
+                    expected_severity: str | None = None) -> dict | None:
         with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM alerts WHERE id=?", (identifier,)).fetchone()
             if not row:
                 return None
-            if row["status"] == "open":
-                conn.execute("UPDATE alerts SET status='acknowledged' WHERE id=?", (identifier,))
-                self.audit(conn, "alert.acknowledged", {"id": identifier})
-            return self.decode(conn.execute("SELECT * FROM alerts WHERE id=?", (identifier,)).fetchone())
+            stale = expected_severity is not None and row["severity"] != expected_severity
+            changed = False
+            if not stale:
+                changed = bool(conn.execute(
+                    "UPDATE alerts SET status='acknowledged',acknowledged_at=?,acknowledged_by=? "
+                    "WHERE id=? AND status='open'", (now_utc(), actor, identifier),
+                ).rowcount)
+                if changed:
+                    self.audit(conn, "alert.acknowledged", {"id": identifier, "actor": actor})
+            item = self.decode(conn.execute("SELECT * FROM alerts WHERE id=?", (identifier,)).fetchone())
+            item["acknowledgement_changed"] = changed
+            item["acknowledgement_stale"] = stale
+            return item
 
     def smtp_settings(self) -> dict:
         defaults = {"enabled": False, "host": "", "port": 25, "security": "starttls", "username": "",
@@ -752,11 +926,18 @@ class Database:
         """Verified candidate IPs from recent observations that are not trusted yet."""
         with self.connect() as conn:
             rows = conn.execute("SELECT id,target_id,resolver_id,domain,resolver_name,checked_at,severity,result "
-                                "FROM observations ORDER BY id DESC LIMIT 300").fetchall()
+                                "FROM observations WHERE checked_at>=? ORDER BY checked_at DESC,id DESC LIMIT 300",
+                                (after(-86400),)).fetchall()
             trusted = {(row["target_id"], row["resolver_id"], row["ip"])
-                       for row in conn.execute("SELECT target_id,resolver_id,ip FROM baselines WHERE revoked=0")}
-        items, seen = [], set()
+                       for row in conn.execute(
+                           "SELECT target_id,resolver_id,ip FROM baselines WHERE revoked=0 AND expires_at>?", (now_utc(),)
+                       )}
+        items, seen, pairs = [], set(), set()
         for row in rows:
+            pair = (row["target_id"], row["resolver_id"])
+            if pair in pairs:
+                continue
+            pairs.add(pair)
             result = json.loads(row["result"] or "{}")
             summary = summarize_result(result)
             for ip in result.get("candidate_ips") or []:
@@ -847,7 +1028,7 @@ class Database:
                                 "LEFT JOIN alerts a ON a.id=n.alert_id ORDER BY n.id DESC LIMIT ?", (limit,)).fetchall()
         return [dict(row) for row in rows]
 
-    def dashboard(self) -> dict:
+    def dashboard(self, *, confirmations=DEFAULT_CONFIRMATIONS) -> dict:
         cutoff = after(-86400)
         with self.connect() as conn:
             summary = {
@@ -857,12 +1038,13 @@ class Database:
                 "observations_24h": conn.execute("SELECT count(*) FROM observations WHERE checked_at>=?", (cutoff,)).fetchone()[0],
                 "open_alerts": conn.execute("SELECT count(*) FROM alerts WHERE status!='resolved'").fetchone()[0],
                 "high_alerts": conn.execute("SELECT count(*) FROM alerts WHERE severity='high' AND status!='resolved'").fetchone()[0],
+                "unacknowledged_high": conn.execute("SELECT count(*) FROM alerts WHERE severity='high' AND status='open'").fetchone()[0],
                 "baseline_count": conn.execute("SELECT count(*) FROM baselines WHERE revoked=0 AND expires_at>?", (now_utc(),)).fetchone()[0],
                 "last_scan_at": conn.execute("SELECT max(checked_at) FROM observations").fetchone()[0],
             }
             rows = conn.execute("SELECT substr(checked_at,1,13) AS hour,count(*) AS count,sum(CASE WHEN severity IN ('low','medium','high','fault') THEN 1 ELSE 0 END) AS anomalies FROM observations WHERE checked_at>=? GROUP BY hour ORDER BY hour", (cutoff,)).fetchall()
             notifications_pending = conn.execute("SELECT count(*) FROM notifications WHERE status IN ('pending','failed') AND attempts<5").fetchone()[0]
-        return {"summary": summary, "activity": [dict(row) for row in rows], "recent_observations": self.observations(limit=8), "alerts": self.alerts(status="open", limit=6), "worker": self.worker_status(), "learning_days": 30,
+        return {"summary": summary, "activity": [dict(row) for row in rows], "recent_observations": self.observations(limit=8), "alerts": self.alerts(status="open", limit=6, confirmations=confirmations), "worker": self.worker_status(), "learning_days": 30,
                 "signal_coverage": self.signal_coverage(), "signal_trends": self.signal_trends(),
                 "notifications_pending": notifications_pending}
 

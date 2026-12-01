@@ -712,6 +712,10 @@ async def inspect_endpoint(domain: str, ip: str, target: dict, timeout: float = 
             result["tls"] = error.tls_evidence
         reason = "探测超时" if isinstance(error, TimeoutError) else f"{type(error).__name__}: {error}"
         if result["tls"]["status"] != "pass":
-            result["tls"].update(reason=reason, reason_code="timeout" if isinstance(error, TimeoutError) else "connection_error")
+            if isinstance(error, OSError):
+                code = "timeout" if isinstance(error, TimeoutError) else "connection_error"
+                result["tls"].update(status="fail", reason=reason, reason_code=code)
+            else:
+                result["tls"].update(reason=reason, reason_code="probe_error")
         result["content"].update(reason=reason, reason_code="timeout" if isinstance(error, TimeoutError) else "fetch_error")
     return result

@@ -4,10 +4,10 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#122b2d">
+  <meta name="theme-color" content="#f6f7fa">
   <title>DNS Monitor · 安全监控</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/app.js" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}">
+  <script src="/static/app.js?v={{ asset_version }}" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">跳转至主要内容</a>
@@ -27,19 +27,25 @@
       <a href="#settings" id="nav-settings" class="nav-item" data-view="settings"><span class="nav-icon" data-icon="lock"></span><span>系统设置</span></a>
       <a href="#users" id="nav-users" class="nav-item" data-view="users"><span class="nav-icon" data-icon="key"></span><span>用户管理</span></a>
     </nav>
-    <div class="sidebar-footer"><span class="status-dot" id="sidebar-worker-dot"></span><div><strong id="sidebar-worker">正在连接采集服务</strong></div><button class="icon-button sidebar-help" data-action="help" aria-label="运行帮助"><span data-icon="help"></span></button></div>
+    <div class="topbar-tools"><span id="connection-status" class="connection-status" role="status"><i class="status-dot"></i><span>连接中</span></span><button class="icon-button" data-action="help" title="使用帮助" aria-label="使用帮助"><span data-icon="help"></span></button><details class="account-menu" id="account-menu">
+        <summary aria-label="账户菜单"><span class="avatar" id="user-avatar" aria-hidden="true">本</span></summary>
+        <div class="account-menu-content">
+          <strong id="account-name"></strong>
+          <button type="button" class="text-button" data-action="auth">修改密码</button>
+          <button type="button" class="text-button" data-action="logout">退出登录</button>
+        </div>
+      </details></div>
   </aside>
   <div class="mobile-scrim" id="mobile-scrim" hidden></div>
   <main id="main" class="main" tabindex="-1">
     <header class="topbar">
-      <div class="breadcrumbs"><button class="icon-button menu-toggle" data-action="menu" aria-label="展开导航"><span data-icon="menu"></span></button></div>
-      <div class="topbar-tools"><span id="connection-status" class="connection-status"><i class="status-dot"></i><span>连接中</span></span><span class="topbar-divider"></span><button class="icon-button" data-action="auth" title="修改密码" aria-label="修改登录密码"><span data-icon="key"></span></button><button class="icon-button" data-action="logout" title="退出登录" aria-label="退出登录"><span data-icon="arrow"></span></button><button class="icon-button" data-action="help" title="使用帮助" aria-label="使用帮助"><span data-icon="help"></span></button><span class="avatar" id="user-avatar" aria-label="当前登录用户">本</span></div>
+      <div class="breadcrumbs"><button class="icon-button menu-toggle" id="mobile-menu-toggle" data-action="menu" aria-label="展开导航" aria-controls="sidebar" aria-expanded="false"><span data-icon="menu"></span></button></div>
+
     </header>
     <div class="workspace">
-      <section class="page-heading"><div><h1 id="page-title">监控总览</h1></div><div class="heading-actions"><button class="button button-secondary" data-action="refresh" id="refresh-button"><span data-icon="refresh"></span><span>刷新</span></button><button class="button button-primary" data-action="primary" id="primary-button"><span data-icon="plus"></span><span id="primary-label">添加监控目标</span></button></div></section>
+      <section class="page-heading"><div class="page-identity"><h1 id="page-title">监控总览</h1><span id="updated-at">每 15 秒自动刷新</span></div><div class="heading-actions"><button class="button button-secondary" data-action="refresh" id="refresh-button"><span data-icon="refresh"></span><span>刷新</span></button><button class="button button-primary" data-action="primary" id="primary-button"><span id="primary-icon" data-icon="plus"></span><span id="primary-label">添加监控目标</span></button></div></section>
       <div id="notice" class="notice" role="status" hidden></div>
-      <section id="view" aria-live="polite" aria-busy="true"><div class="initial-loading"><span class="spinner"></span><span>正在读取监控数据…</span></div></section>
-      <footer class="workspace-footer"><span id="updated-at">每 15 秒自动刷新</span></footer>
+      <section id="view" aria-busy="true"><div class="initial-loading"><span class="spinner"></span><span>正在读取监控数据…</span></div></section>
     </div>
   </main>
   <dialog id="modal" class="modal" aria-labelledby="modal-title"><div class="modal-heading"><div><h2 id="modal-title"></h2></div><button class="icon-button" data-action="close-modal" aria-label="关闭窗口"><span data-icon="close"></span></button></div><div id="modal-body"></div></dialog>

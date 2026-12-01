@@ -75,8 +75,14 @@ def _restricted(ip):
 
 def _tls_kind(tls):
     """Distinguish failed authentication from routine service failures."""
-    if tls.get("status") != "fail":
-        return tls.get("status", "unknown")
+    status = tls.get("status", "unknown")
+    code = tls.get("reason_code")
+    if status in {"unknown", "fail"} and code in {
+        "timeout", "connection_error", "certificate_expired", "certificate_not_yet_valid",
+    }:
+        return "availability"
+    if status != "fail":
+        return status
     reason = _normal(" ".join(str(tls.get(k, "")) for k in ("reason_code", "reason", "error", "error_type", "verify_message")))
     if any(word in reason for word in ("expired", "not yet valid", "not_yet_valid", "过期", "尚未生效")):
         return "availability"
@@ -124,6 +130,9 @@ def _fingerprint_refs(trusted, history):
         fingerprint = content.get("fingerprint")
         if isinstance(fingerprint, dict):
             refs.append({"fingerprint": fingerprint, "text": content.get("text", ""), "title": content.get("title", "")})
+    # A recent page can help bootstrap comparison, but cannot override trusted content.
+    if refs:
+        return refs
     for item in history or []:
         if not isinstance(item, dict):
             continue
@@ -537,22 +546,39 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
         reasons.append("部分 IP 的网页获取失败，未将其重复计为内容污染证据")
 
     high = (tls_security & strong_disagreement) | (tls_security & outside_official)
+    security_causes = [
+        ("tls_identity", tls_security),
+        ("restricted_ip", restricted),
+        ("contradicted_nxdomain", contradicted_nxdomain),
+        ("unsafe_redirect", redirect_failed),
+        ("external_asset_change", asset_escalation),
+        ("outside_official_ranges", outside_official),
+        ("content_and_reference_mismatch", content_failed and disagreement),
+    ]
+    faults = [("dns_unavailable", dns_fault), ("tls_unavailable", tls_fault), ("http_unavailable", content_fault)]
     if high:
         severity, category = "high", "suspected_pollution"
+        reason_codes = ["tls_identity_with_dns_conflict"]
         reasons.append("同一 IP 同时出现独立参照分歧或官方地址段不符以及 TLS 身份异常，建议立即处置")
-    elif tls_security or restricted or contradicted_nxdomain or redirect_failed or asset_escalation or outside_official or (content_failed and disagreement):
+    elif any(present for _, present in security_causes):
         severity, category = "medium", "suspected_pollution"
+        reason_codes = [code for code, present in security_causes if present]
+    elif any(present for _, present in faults):
+        severity, category = "fault", "availability"
+        reason_codes = [code for code, present in faults if present]
     elif disagreement or content_failed:
         severity = "low"
         category = "suspected_pollution" if content_failed else "change"
-    elif dns_fault or tls_fault or content_fault:
-        severity, category = "fault", "availability"
+        reason_codes = ["content_mismatch" if content_failed else "reference_disagreement"]
     elif new_ips:
         severity, category = "low", "change"
+        reason_codes = ["new_ip"]
     elif not verified_observed or tls_unknown or content_unknown:
         severity, category = "unknown", "incomplete"
+        reason_codes = ["verification_incomplete"]
     else:
         severity, category = "normal", "normal"
+        reason_codes = []
         reasons.append("本次解析、TLS 和已配置的网页特征检查通过")
 
     dns_signal = "fail" if new_ips or disagreement or restricted or contradicted_nxdomain or official_signal == "fail" else "unknown" if dns_fault or not observed else "pass"
@@ -561,6 +587,7 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
     return {
         "severity": severity,
         "category": category,
+        "reason_codes": reason_codes,
         "reasons": reasons,
         "signals": {
             "dns": {"status": dns_signal, "new_ips": sorted(new_ips), "reference_disagreement": sorted(disagreement),

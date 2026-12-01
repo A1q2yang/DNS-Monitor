@@ -12,6 +12,7 @@ import ssl
 
 from .config import Settings
 from .db import Database, after, now_utc
+from .incidents import ALERT_RANK
 
 SEVERITY = {
     "high": {"label": "高危", "color": "#b3261e", "bg": "#fdecea", "text": "#7f1d1d"},
@@ -21,7 +22,6 @@ SEVERITY = {
     "unknown": {"label": "未知", "color": "#6b7280", "bg": "#f3f4f6", "text": "#374151"},
     "normal": {"label": "正常", "color": "#15803d", "bg": "#ecfdf3", "text": "#14532d"},
 }
-RANK = {"low": 1, "medium": 2, "high": 3, "fault": 2, "unknown": 0, "normal": 0}
 TEMPLATES = {
     "classic": {"name": "经典表格", "description": "白底信息表，适合邮件客户端兼容性优先。"},
     "card": {"name": "告警卡片", "description": "彩色卡片和醒目等级徽标，默认推荐。"},
@@ -243,10 +243,10 @@ async def send_pending(db: Database, settings: Settings, limit: int = 10):
     config = db.smtp_settings()
     if not config["enabled"] or not config["host"]:
         return 0
-    minimum = RANK.get(config.get("min_severity", "low"), 1)
+    minimum = ALERT_RANK.get(config.get("min_severity", "low"), 1)
     sent = 0
     for item in db.pending_notifications(limit):
-        if RANK.get(item["severity"], 0) < minimum:
+        if ALERT_RANK.get(item["severity"], 0) < minimum:
             db.mark_notification(item["id"], "skipped", "低于邮件通知等级")
             continue
         if item["created_at"] < after(-86400):

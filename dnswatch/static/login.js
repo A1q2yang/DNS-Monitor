@@ -39,4 +39,5 @@
       button.textContent = "登录";
     }
   });
+  button.disabled = false;
 })();

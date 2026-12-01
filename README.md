@@ -2,6 +2,10 @@
 
 用于企业网络的轻量 DNS 安全监控应用。Python、FastAPI 与 SQLite，无微步或其他威胁情报 API，也不依赖前端 CDN。可监控指定递归 DNS，保存每次主动查询结果，并对返回的 IP 进行 TLS 和网页特征验证。
 
+## Windows HTTPS 部署
+
+`deploy/run-web.ps1` 和 `deploy/run-worker.ps1` 默认使用本机 HTTPS 地址。供其他电脑访问时，在部署主机设置机器级环境变量 `DNSWATCH_ALLOWED_HOSTS`（保留 `localhost,127.0.0.1,[::1]` 并加入实际管理域名）和 `DNSWATCH_PUBLIC_URL`（与 TLS 证书匹配的完整 HTTPS 地址）。确保 Web 与 Worker 的任务进程均已读取这些设置。邮件密码可通过部署环境的 `DNSWATCH_SMTP_PASSWORD` 提供。
+
 ## 本机运行
 
 需要 Python 3.11+。本项目已在 Python 3.14 验证。

@@ -539,7 +539,7 @@ def test_recent_fingerprints_are_read_from_stored_endpoints(db):
         "html": {"dom_tags": ["html", "body"], "skeleton_sha": "skeleton", "meta": {}},
         "headers": {},
     }
-    db.save_observation(target, resolver, dns_answer(resolver), [], [item], result("low"))
+    db.save_observation(target, resolver, dns_answer(resolver), [], [item], result("normal"))
     stored = db.recent_fingerprints(target["id"], resolver["id"])
     assert len(stored) == 1
     assert stored[0]["fingerprint"]["kind"] == "html"

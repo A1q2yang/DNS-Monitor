@@ -143,11 +143,10 @@ class ResolverInput(BaseModel):
         return self
 
 
-class BaselineApproval(BaseModel):
+class BaselineSelection(BaseModel):
     model_config = ConfigDict(extra="forbid")
     observation_id: int = Field(gt=0)
     ip: str
-    expires_days: int = Field(default=90, ge=1, le=365)
 
     @field_validator("ip")
     @classmethod
@@ -155,10 +154,26 @@ class BaselineApproval(BaseModel):
         return str(ipaddress.ip_address(value))
 
 
+class BaselineApproval(BaselineSelection):
+    expires_days: int = Field(default=90, ge=1, le=365)
+
+
 class BaselineBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    observation_ids: list[int] = Field(min_length=1, max_length=100)
+    observation_ids: list[int] = Field(default_factory=list, max_length=100)
+    addresses: list[BaselineSelection] = Field(default_factory=list, max_length=100)
     expires_days: int = Field(default=90, ge=1, le=365)
+
+    @model_validator(mode="after")
+    def exactly_one_selection(self):
+        if bool(self.observation_ids) == bool(self.addresses):
+            raise ValueError("请选择解析记录或具体地址")
+        return self
+
+
+class AlertAcknowledgement(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    expected_severity: str | None = None
 
 
 class LoginInput(BaseModel):

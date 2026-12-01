@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import hmac
 import logging
 from pathlib import Path
@@ -17,17 +18,18 @@ from pydantic import ValidationError
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import Settings
-from .db import Database, after
-from .models import (BaselineApproval, BaselineBatch, LoginInput, PasswordChange, ResolverInput,
+from .db import Database, after, now_utc
+from .incidents import ALERT_RANK, HIGH_RECOVERY_REFERENCES, SEVERITIES
+from .models import (AlertAcknowledgement, BaselineApproval, BaselineBatch, LoginInput, PasswordChange, ResolverInput,
                      SmtpSettingsInput, TargetInput, UserCreate, UserUpdate)
 from .notify import TEMPLATES, render_email, send_test, test_payload
 from .ranges import MICROSOFT365_SOURCE, refresh_ranges, source_status
+from .rules import TRUSTED_SOURCES
 from .security import (hash_password, new_csrf_token, new_session_token, normalize_username,
                        token_digest, verify_password)
 from .service import evidence_config, independent_references
 
 ASSETS = Path(__file__).parent
-SEVERITIES = {"normal", "low", "medium", "high", "fault", "unknown"}
 SESSION_COOKIE = "dnswatch_session"
 LOGIN_WINDOW_SECONDS = 900
 LOGIN_MAX_FAILURES = 5
@@ -35,12 +37,17 @@ DUMMY_PASSWORD_HASH = hash_password("dnswatch-dummy-password")
 log = logging.getLogger(__name__)
 
 
-def _approval_blocker(database: Database, item: dict, ip: str) -> str | None:
-    target = database.get_config("targets", item["target_id"])
-    resolver = database.get_config("resolvers", item["resolver_id"])
+def _approval_blocker(database: Database, conn, item: dict, ip: str, latest_id: int | None) -> str | None:
+    target = database.get_config("targets", item["target_id"], connection=conn)
+    resolver = database.get_config("resolvers", item["resolver_id"], connection=conn)
     if not target or not resolver:
         return "目标或 DNS 已归档，不能批准旧记录"
-    if item["result"].get("config_snapshot") != evidence_config(target, resolver):
+    if ip not in item["ips"]:
+        return "所选 IP 不属于该次解析记录"
+    if item["id"] != latest_id:
+        return "已有更新的采样，请使用最新证据"
+    if (item["result"].get("config_snapshot") != evidence_config(target, resolver)
+            or not database.config_matches(conn, item)):
         return "验证配置已改变，请重新采集后再批准"
     check = next((endpoint for endpoint in item["endpoints"] if endpoint["ip"] == ip), {})
     assessment = item["result"].get("per_ip", {}).get(ip, {})
@@ -51,6 +58,64 @@ def _approval_blocker(database: Database, item: dict, ip: str) -> str | None:
     if datetime.fromisoformat(item["checked_at"]) < datetime.now(timezone.utc) - timedelta(hours=24):
         return "该次验证已超过24小时，请重新采集后再批准"
     return None
+
+
+def _baseline_decisions(database: Database, conn, body: BaselineBatch, *, apply: bool = False,
+                        observation: dict | None = None) -> list[dict]:
+    """Resolve each address once and recheck current evidence inside the write transaction."""
+    observations = {observation["id"]: observation} if observation else {}
+    latest_by_pair = {}
+    chosen = {}
+    decisions = []
+    if body.addresses:
+        selections = [(item.observation_id, item.ip) for item in body.addresses]
+    else:
+        selections = [(identifier, None) for identifier in dict.fromkeys(body.observation_ids)]
+    for identifier, ip in selections:
+        if identifier not in observations:
+            observations[identifier] = database.observation(identifier, connection=conn)
+        item = observations[identifier]
+        if not item:
+            decisions.append({
+                "observation_id": identifier, "ip": ip, "status": "blocked", "reason": "解析记录不存在",
+            })
+            continue
+        for address in [ip] if ip else item.get("ips", []):
+            key = (item["target_id"], item["resolver_id"], address)
+            previous = chosen.get(key)
+            if previous is None or (item["checked_at"], item["id"]) > (previous["checked_at"], previous["id"]):
+                chosen[key] = item
+    for (target_id, resolver_id, ip), item in sorted(chosen.items()):
+        pair = (target_id, resolver_id)
+        if pair not in latest_by_pair:
+            latest = conn.execute(
+                "SELECT id FROM observations WHERE target_id=? AND resolver_id=? "
+                "ORDER BY checked_at DESC,id DESC LIMIT 1", pair,
+            ).fetchone()
+            latest_by_pair[pair] = latest["id"] if latest else None
+        # Read live trust separately from the historical DNS and content verdicts.
+        active = conn.execute(
+            "SELECT source FROM baselines WHERE target_id=? AND resolver_id=? AND ip=? AND revoked=0 AND expires_at>?",
+            (target_id, resolver_id, ip, now_utc()),
+        ).fetchone()
+        if ip in item["ips"] and active and active["source"] in TRUSTED_SOURCES:
+            status, reason = "trusted", "已在可信范围"
+        else:
+            reason = _approval_blocker(database, conn, item, ip, latest_by_pair[pair])
+            status = "blocked" if reason else "eligible"
+        decision = {
+            "observation_id": item["id"], "ip": ip, "domain": item["domain"],
+            "resolver_name": item["resolver_name"], "checked_at": item["checked_at"],
+            "status": status, "reason": reason,
+        }
+        if apply and status == "eligible":
+            baseline = database.add_baseline(item, ip, "manual", body.expires_days, connection=conn)
+            if baseline is None:
+                decision.update(status="blocked", reason="配置或信任状态已改变，请重新采集")
+            else:
+                decision.update(status="approved", baseline=baseline, expires_at=baseline["expires_at"])
+        decisions.append(decision)
+    return decisions
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -76,6 +141,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.settings = settings
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts), www_redirect=False)
     templates = Jinja2Templates(directory=str(ASSETS / "templates"))
+    # A release must load matching templates and scripts, including after a cached visit.
+    digest = sha256()
+    for filename in ("app.js", "login.js", "style.css"):
+        digest.update((ASSETS / "static" / filename).read_bytes())
+    asset_context = {"asset_version": digest.hexdigest()[:16]}
 
     def session_from_cookie(request: Request) -> dict | None:
         token = request.cookies.get(SESSION_COOKIE, "")
@@ -171,13 +241,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/")
     def index(request: Request):
-        return templates.TemplateResponse(request=request, name="index.html", context={})
+        return templates.TemplateResponse(request=request, name="index.html", context=asset_context)
 
     @app.get("/login")
     def login_page(request: Request):
         if request.state.session:
             return RedirectResponse("/", status_code=303)
-        return templates.TemplateResponse(request=request, name="login.html", context={})
+        return templates.TemplateResponse(request=request, name="login.html", context=asset_context)
 
     @app.post("/api/auth/login")
     def login(body: LoginInput, request: Request, response: Response):
@@ -230,9 +300,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(403, "仅登录会话可以修改密码")
         user = database.find_user(session["username"])
         if not user or not verify_password(body.current_password, user["password_hash"]):
-            raise HTTPException(401, "当前密码不正确")
-        database.update_password(user["id"], hash_password(body.new_password))
-        database.delete_other_sessions(user["id"], session["token_hash"])
+            raise HTTPException(422, "当前密码不正确")
+        if body.current_password == body.new_password:
+            raise HTTPException(422, "新密码必须与当前密码不同")
+        updated = database.update_password(
+            user["id"], user["password_hash"], hash_password(body.new_password), session["token_hash"],
+        )
+        if not updated:
+            raise HTTPException(409, "账号或会话已变化，请重新登录后再试")
         return {"ok": True}
 
     @app.get("/api/users")
@@ -253,11 +328,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, "用户不存在")
         if identifier == request.state.user.get("id"):
             raise HTTPException(409, "不能在用户管理中修改当前登录账号，请使用右上角修改密码")
-        if target["role"] == "admin" and target["enabled"] and (body.role not in {None, "admin"} or body.enabled is False):
-            if database.count_admins(exclude_id=identifier) == 0:
-                raise HTTPException(409, "至少需要保留一个启用的管理员")
-        user = database.update_user(identifier, role=body.role, enabled=body.enabled,
-                                    password_hash=hash_password(body.password) if body.password else None)
+        try:
+            user = database.update_user(identifier, role=body.role, enabled=body.enabled, password=body.password)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
         if not user:
             raise HTTPException(404, "用户不存在")
         return user
@@ -270,9 +344,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(404, "用户不存在")
         if identifier == request.state.user.get("id"):
             raise HTTPException(409, "不能删除当前登录账号")
-        if target["role"] == "admin" and target["enabled"] and database.count_admins(exclude_id=identifier) == 0:
-            raise HTTPException(409, "至少需要保留一个启用的管理员")
-        database.delete_user(identifier)
+        try:
+            deleted = database.delete_user(identifier)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not deleted:
+            raise HTTPException(404, "用户不存在")
         return {"ok": True}
 
     @app.get("/api/health")
@@ -280,7 +357,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"status": "ok"}
 
     def smtp_payload() -> dict:
-        return {"settings": database.smtp_settings(), "templates": TEMPLATES,
+        return {"settings": database.smtp_settings(), "templates": TEMPLATES, "severity_order": list(ALERT_RANK),
                 "password_configured": bool(settings.smtp_password)}
 
     @app.get("/api/notifications/settings")
@@ -338,7 +415,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/dashboard")
     def dashboard():
-        data = database.dashboard()
+        data = database.dashboard(confirmations=settings.confirmation_count)
+        data["alert_policy"] = {
+            "confirmations": settings.confirmation_count,
+            "high_recovery_references": HIGH_RECOVERY_REFERENCES,
+        }
         with database.connect() as conn:
             data["queued_jobs"] = conn.execute("SELECT count(*) FROM jobs WHERE status IN ('queued','running')").fetchone()[0]
             row = conn.execute("SELECT * FROM jobs ORDER BY created_at DESC,id DESC LIMIT 1").fetchone()
@@ -439,23 +520,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/observations/{identifier}")
     def observation(identifier: int):
-        item = database.observation(identifier)
-        if not item:
-            raise HTTPException(404, "解析记录不存在")
+        with database.connect() as conn:
+            conn.execute("BEGIN")
+            item = database.observation(identifier, connection=conn)
+            if not item:
+                raise HTTPException(404, "解析记录不存在")
+            decisions = _baseline_decisions(database, conn, BaselineBatch(observation_ids=[identifier]), observation=item)
+            item["approval"] = {row["ip"]: {"status": row["status"], "reason": row["reason"]} for row in decisions}
         return item
 
     @app.get("/api/alerts")
     def alerts(status: str | None = None, severity: str | None = None, limit: int = Query(100, ge=1, le=500)):
-        if status and status not in {"open", "acknowledged", "resolved"}:
+        if status and status not in {"unresolved", "open", "acknowledged", "resolved"}:
             raise HTTPException(422, "未知的告警状态")
         if severity and severity not in SEVERITIES:
             raise HTTPException(422, "未知的风险等级")
-        return {"items": database.alerts(status, severity, limit)}
+        return {"items": database.alerts(status, severity, limit, confirmations=settings.confirmation_count)}
 
     @app.post("/api/alerts/{identifier}/ack")
-    def acknowledge(identifier: int, request: Request):
+    def acknowledge(identifier: int, request: Request, body: AlertAcknowledgement | None = None):
         require_admin(request)
-        item = database.acknowledge(identifier)
+        item = database.acknowledge(
+            identifier, actor=request.state.user["username"], expected_severity=body.expected_severity if body else None,
+        )
         if not item:
             raise HTTPException(404, "告警不存在")
         return item
@@ -467,52 +554,51 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/baselines", status_code=201)
     def approve_baseline(body: BaselineApproval, request: Request):
         require_admin(request)
-        item = database.observation(body.observation_id)
-        if not item or body.ip not in item["ips"]:
-            raise HTTPException(422, "所选 IP 不属于该次解析记录")
-        blocker = _approval_blocker(database, item, body.ip)
-        if blocker:
-            raise HTTPException(409, blocker)
-        baseline = database.add_baseline(item, body.ip, "manual", body.expires_days)
-        if baseline is None:
-            raise HTTPException(409, "配置或信任状态已改变，请重新采集后再批准")
-        return baseline
+        selection = BaselineBatch(addresses=[body], expires_days=body.expires_days)
+        with database.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            item = database.observation(body.observation_id, connection=conn)
+            if not item or body.ip not in item["ips"]:
+                raise HTTPException(422, "所选 IP 不属于该次解析记录")
+            decision = _baseline_decisions(database, conn, selection, apply=True)[0]
+            if decision["status"] != "approved":
+                raise HTTPException(409, decision["reason"])
+            return decision["baseline"]
+
+    @app.post("/api/baselines/preview")
+    def preview_baselines(body: BaselineBatch, request: Request):
+        require_admin(request)
+        with database.connect() as conn:
+            conn.execute("BEGIN")
+            decisions = _baseline_decisions(database, conn, body)
+        return {"items": decisions, "expires_days": body.expires_days}
 
     @app.post("/api/baselines/batch")
     def approve_baselines_batch(body: BaselineBatch, request: Request):
         require_admin(request)
-        approved, skipped, details, seen = 0, 0, [], set()
-        for identifier in dict.fromkeys(body.observation_ids):
-            item = database.observation(identifier)
-            if not item:
-                skipped += 1
-                if len(details) < 50:
-                    details.append({"observation_id": identifier, "reason": "解析记录不存在"})
-                continue
-            for ip in item.get("ips", []):
-                key = (item["target_id"], item["resolver_id"], ip)
-                if key in seen:
-                    continue
-                seen.add(key)
-                blocker = _approval_blocker(database, item, ip)
-                if blocker:
-                    skipped += 1
-                    if len(details) < 50:
-                        details.append({"observation_id": identifier, "ip": ip, "reason": blocker})
-                    continue
-                baseline = database.add_baseline(item, ip, "manual", body.expires_days)
-                if baseline is None:
-                    skipped += 1
-                    if len(details) < 50:
-                        details.append({"observation_id": identifier, "ip": ip, "reason": "配置或信任状态已改变，请重新采集后再批准"})
-                else:
-                    approved += 1
-        return {"approved": approved, "skipped": skipped,
-                "observations": len(body.observation_ids), "details": details}
+        with database.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            decisions = _baseline_decisions(database, conn, body, apply=True)
+        approved = sum(item["status"] == "approved" for item in decisions)
+        details = [item for item in decisions if item["status"] != "approved"]
+        for item in decisions:
+            item.pop("baseline", None)
+        return {"approved": approved, "skipped": len(details), "observations": len(body.observation_ids),
+                "details": details[:50], "items": decisions}
 
     @app.get("/api/baselines/candidates")
     def baseline_candidates():
         return {"items": database.baseline_candidates()}
+
+    @app.post("/api/baselines/revoke")
+    def revoke_selection(identifiers: list[int], request: Request):
+        require_admin(request)
+        if not identifiers:
+            raise HTTPException(422, "请选择要移出的地址")
+        count = database.revoke_selection(identifiers)
+        if not count:
+            raise HTTPException(409, "地址范围已改变，请刷新列表后重新核对")
+        return {"removed": count}
 
     @app.delete("/api/baselines/{identifier}")
     def revoke_baseline(identifier: int, request: Request):
