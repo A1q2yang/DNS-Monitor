@@ -958,3 +958,9 @@ tbody tr:hover, tbody tr:focus-within { background: #f5f6fc; }
 @media (max-width: 900px) {
   .stat-card:nth-child(even) { border-inline-end: 1px solid var(--line); }
 }
+.history-add { width: 26px; height: 26px; vertical-align: middle; }
+.history-options { margin: 18px 0; }
+.history-options fieldset { border: 1px solid var(--line); border-radius: 6px; max-height: 260px; overflow: auto; padding: 6px 12px; }
+.history-options legend { font-weight: 550; }
+.history-choice { display: flex; align-items: center; gap: 10px; padding: 7px 0; cursor: pointer; }
+.history-choice time { margin-left: auto; color: var(--muted); font-size: 12px; }

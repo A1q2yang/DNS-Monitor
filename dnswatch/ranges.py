@@ -56,7 +56,10 @@ async def refresh_ranges(db: Database, settings: Settings, source: str = MICROSO
 
 
 def load_networks(db: Database, source: str, max_age_hours: int = 24) -> dict | None:
-    row = db.official_ranges(source)
+    return parse_networks(db.official_ranges(source), source, max_age_hours)
+
+
+def parse_networks(row: dict | None, source: str, max_age_hours: int) -> dict | None:
     if not row:
         return None
     networks = []

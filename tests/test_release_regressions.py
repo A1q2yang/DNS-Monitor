@@ -129,6 +129,38 @@ class ReleaseRegressions(unittest.TestCase):
         self.assertEqual(routes["/api/baselines/batch"](batch, request)["skipped"], 1)
         self.assertEqual(self.db.baselines(), [])
 
+    def test_history_picker_uses_per_ip_evidence_and_live_official_ranges(self):
+        from fastapi import HTTPException
+
+        path = "/api/baselines/history/{target_id}/{resolver_id}"
+        routes = {next(iter(r.methods)): r.endpoint for r in self.app.routes if r.path == path}
+        request = SimpleNamespace(state=SimpleNamespace(user={"role": "admin"}))
+        self.target = self.db.update_config("targets", self.target["id"], {"official_ranges": "microsoft365"})
+        pair = self.target["id"], self.resolver["id"]
+        self.db.save_official_ranges("microsoft365", ["2001:db8::/32"])
+        ips = [A, "2001:db8::1", "8.8.8.8", "9.9.9.9"]
+        result = {"severity": "normal", "category": "normal", "reasons": [],
+                  "config_snapshot": evidence_config(self.target, self.resolver)}
+        first = self.db.save_observation(self.target, self.resolver, {"status": "ok", "ips": ips}, [],
+                                         [fp_endpoint(ip) for ip in ips], result)
+        self.db.add_baseline(first, ips[2], "manual", 7)
+        self.db.save_observation(self.target, self.resolver, {"status": "ok", "ips": [ips[3]]}, [],
+                                 [{"ip": ips[3], "tls": {"status": "fail"}}], result)
+        items = routes["GET"](*pair, request)["items"]
+        self.assertEqual([(i["ip"], i["observation_id"]) for i in items], [(A, first["id"])])
+        batch = BaselineBatch(addresses=[{"observation_id": first["id"], "ip": A}])
+        self.db.save_official_ranges("microsoft365", [A + "/32"])
+        with self.assertRaises(HTTPException) as changed:
+            routes["POST"](*pair, batch, request)
+        self.assertEqual(changed.exception.status_code, 409)
+        self.db.save_official_ranges("microsoft365", ["2001:db8::/32"])
+        self.assertEqual(routes["POST"](*pair, batch, request)["approved"], 1)
+        self.assertEqual(routes["GET"](*pair, request)["items"], [])
+        viewer = SimpleNamespace(state=SimpleNamespace(user={"role": "viewer"}))
+        with self.assertRaises(HTTPException) as denied:
+            routes["GET"](*pair, viewer)
+        self.assertEqual(denied.exception.status_code, 403)
+
     def test_current_trust_is_scoped_and_repeated_approval_preserves_expiry(self):
         first = self.save("normal")
         request = SimpleNamespace(state=SimpleNamespace(user={"role": "admin"}))

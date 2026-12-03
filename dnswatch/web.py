@@ -4,6 +4,8 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import hmac
+import ipaddress
+import json
 import logging
 from pathlib import Path
 import sqlite3
@@ -23,7 +25,7 @@ from .incidents import ALERT_RANK, HIGH_RECOVERY_REFERENCES, SEVERITIES
 from .models import (AlertAcknowledgement, BaselineApproval, BaselineBatch, LoginInput, PasswordChange, ResolverInput,
                      SmtpSettingsInput, TargetInput, UserCreate, UserUpdate)
 from .notify import TEMPLATES, render_email, send_test, test_payload
-from .ranges import MICROSOFT365_SOURCE, refresh_ranges, source_status
+from .ranges import MICROSOFT365_SOURCE, parse_networks, refresh_ranges, source_status
 from .rules import TRUSTED_SOURCES
 from .security import (hash_password, new_csrf_token, new_session_token, normalize_username,
                        token_digest, verify_password)
@@ -37,14 +39,14 @@ DUMMY_PASSWORD_HASH = hash_password("dnswatch-dummy-password")
 log = logging.getLogger(__name__)
 
 
-def _approval_blocker(database: Database, conn, item: dict, ip: str, latest_id: int | None) -> str | None:
+def _approval_blocker(database: Database, conn, item: dict, ip: str, latest_id: int | None = None) -> str | None:
     target = database.get_config("targets", item["target_id"], connection=conn)
     resolver = database.get_config("resolvers", item["resolver_id"], connection=conn)
     if not target or not resolver:
         return "目标或 DNS 已归档，不能批准旧记录"
     if ip not in item["ips"]:
         return "所选 IP 不属于该次解析记录"
-    if item["id"] != latest_id:
+    if latest_id is not None and item["id"] != latest_id:
         return "已有更新的采样，请使用最新证据"
     if (item["result"].get("config_snapshot") != evidence_config(target, resolver)
             or not database.config_matches(conn, item)):
@@ -585,6 +587,73 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             item.pop("baseline", None)
         return {"approved": approved, "skipped": len(details), "observations": len(body.observation_ids),
                 "details": details[:50], "items": decisions}
+
+    def history_choices(conn, target_id, resolver_id, selected=None):
+        target = database.get_config("targets", target_id, connection=conn)
+        resolver = database.get_config("resolvers", resolver_id, connection=conn)
+        if not target or not resolver or resolver["role"] != "monitored":
+            raise HTTPException(404, "监控目标或 DNS 已不可用")
+        source = target.get("official_ranges")
+        networks = []
+        if source:
+            ranges = parse_networks(database.official_ranges(source, connection=conn), source,
+                                    settings.range_max_age_hours)
+            if not ranges or ranges["stale"]:
+                raise HTTPException(409, "请先同步该域名的官方地址段，再选择历史 IP")
+            networks = ranges["networks"]
+
+        trusted = {r["ip"] for r in conn.execute(
+            "SELECT ip FROM baselines WHERE target_id=? AND resolver_id=? AND revoked=0 AND expires_at>?",
+            (target_id, resolver_id, now_utc()),
+        )}
+        # DNS 轮转后仍可使用该 IP 自己最近一次证据；失败记录优先于更早的成功记录。
+        rows = conn.execute("SELECT id,ips FROM observations WHERE target_id=? AND resolver_id=? "
+                            "AND checked_at>=? ORDER BY checked_at DESC,id DESC",
+                            (target_id, resolver_id, after(-86400)))
+        seen = set()
+        choices = {}
+        for row in rows:
+            observation = None
+            for ip in json.loads(row["ips"]):
+                if ip in seen or ip in trusted:
+                    continue
+                seen.add(ip)
+                key = (row["id"], ip)
+                if selected is not None and key not in selected:
+                    continue
+                address = ipaddress.ip_address(ip)
+                if any(address in network for network in networks):
+                    continue
+                if observation is None:
+                    observation = database.observation(row["id"], connection=conn)
+                if not _approval_blocker(database, conn, observation, ip):
+                    choices[key] = observation
+        return choices
+
+    @app.get("/api/baselines/history/{target_id}/{resolver_id}")
+    def history_candidates(target_id: int, resolver_id: int, request: Request):
+        require_admin(request)
+        with database.connect() as conn:
+            conn.execute("BEGIN")
+            choices = history_choices(conn, target_id, resolver_id)
+            return {"items": [{"observation_id": ident, "ip": ip, "checked_at": item["checked_at"]}
+                              for (ident, ip), item in choices.items()]}
+
+    @app.post("/api/baselines/history/{target_id}/{resolver_id}")
+    def trust_history(target_id: int, resolver_id: int, body: BaselineBatch, request: Request):
+        require_admin(request)
+        selected = {(item.observation_id, item.ip) for item in body.addresses}
+        if not selected:
+            raise HTTPException(422, "请选择历史 IP")
+        with database.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            choices = history_choices(conn, target_id, resolver_id, selected)
+            if selected != choices.keys():
+                raise HTTPException(409, "所选 IP 的证据或覆盖范围已改变，请重新选择")
+            for (_, ip), item in choices.items():
+                if database.add_baseline(item, ip, "manual", body.expires_days, connection=conn) is None:
+                    raise HTTPException(409, "配置已改变，请重新选择")
+        return {"approved": len(choices)}
 
     @app.get("/api/baselines/candidates")
     def baseline_candidates():

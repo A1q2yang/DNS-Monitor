@@ -507,10 +507,12 @@
       const expiry=group.items.map(b=>b.expires_at).filter(Boolean).sort()[0];
       const expired=expiry&&new Date(expiry).getTime()<Date.now();
       const ids=group.items.map(b=>b.id);
-      const chips=group.items.slice().sort((a,b)=>String(a.ip).localeCompare(String(b.ip),undefined,{numeric:true})).map(b=>`<span class="baseline-ip"><span>${esc(b.ip)}</span>${isAdmin()&&ids.length>1?`<button type="button" data-action="delete-baseline" data-id="${safeId(b.id)}" aria-label="移出 ${esc(b.ip)}" title="移出此地址">×</button>`:""}</span>`).join("");
-      return `<tr class="${expired?"row-disabled":""}"><td>${domainCell(group.domain,group.resolver)}</td><td><div class="ip-list">${chips}</div><div class="cell-sub">共 ${num(group.items.length)} 个地址</div></td><td><span class="baseline-source">${esc(sourceText)}</span></td><td><span class="mono">${esc(date(created))}</span><div class="cell-sub">最近加入</div></td><td><span class="mono">${esc(date(expiry))}</span><div class="cell-sub">${group.items.length>1?"最早到期":"到期时间"}${expired?" · 已过期":""}</div></td><td><div class="table-actions">${isAdmin()?`<button class="text-button danger" data-action="delete-baseline-group" data-ids="${ids.map(safeId).join(",")}">${ids.length===1?"移出此地址":`移出这 ${num(ids.length)} 个地址`}</button>`:'<span class="text-muted">只读</span>'}</div></td></tr>`;
+      const chips=group.items.slice().sort((a,b)=>String(a.ip).localeCompare(String(b.ip),undefined,{numeric:true})).map(b=>`<span class="baseline-ip"><span>${esc(b.ip)}</span>${isAdmin()?`<button type="button" data-action="delete-baseline" data-id="${safeId(b.id)}" aria-label="移出 ${esc(b.ip)}" title="移出此地址">×</button>`:""}</span>`).join("");
+      const first=group.items[0];
+      const add=isAdmin()?`<button type="button" class="icon-button history-add" data-action="add-history-ip" data-target="${safeId(first.target_id)}" data-resolver="${safeId(first.resolver_id)}" aria-label="为 ${esc(group.domain)} 在 ${esc(group.resolver)} 新增可信地址">${icon("plus")}</button>`:"";
+      return `<tr class="${expired?"row-disabled":""}"><td>${domainCell(group.domain,group.resolver)}</td><td><div class="ip-list">${chips}${add}</div><div class="cell-sub">共 ${num(group.items.length)} 个地址</div></td><td><span class="baseline-source">${esc(sourceText)}</span></td><td><span class="mono">${esc(date(created))}</span><div class="cell-sub">最近加入</div></td><td><span class="mono">${esc(date(expiry))}</span><div class="cell-sub">${group.items.length>1?"最早到期":"到期时间"}${expired?" · 已过期":""}</div></td><td><div class="table-actions">${isAdmin()?`<button class="text-button danger" data-action="delete-baseline-group" data-ids="${ids.map(safeId).join(",")}">${ids.length===1?"移出此地址":`移出这 ${num(ids.length)} 个地址`}</button>`:'<span class="text-muted">只读</span>'}</div></td></tr>`;
     }).join("");
-    return `${panel("可信与官方地址",`${tabBar}${searchFilter("搜索域名或 IP 地址")}${table(["域名 / DNS","可信地址","确认来源","加入时间","有效期至","操作"],rows,empty(state.filters.search?"没有匹配的基线":"尚未建立可信基线",state.filters.search?"":"",{icon:"shield",action:state.filters.search?"clear-filters":"view-candidates",button:state.filters.search?"清除筛选":"查看候选地址"}))}<div class="table-footer"><span>共 ${num(items.length)} 个地址 · ${num(groups.length)} 个域名/DNS</span></div>`,{icon:"shield"})}`;
+    return `${panel("可信与官方地址",`${tabBar}${searchFilter("搜索域名或 IP 地址")}${table(["域名 / DNS","可信地址","确认来源","加入时间","有效期至","操作"],rows,empty(state.filters.search?"没有匹配的基线":"尚未建立可信基线",state.filters.search?"":"",{icon:"shield",action:state.filters.search?"clear-filters":"view-candidates",button:state.filters.search?"清除筛选":"查看候选地址"}))}<div class="table-footer"><span>共 ${num(items.length)} 个地址 · ${num(groups.length)} 个域名/DNS</span></div>`,{tools:isAdmin()?`<button type="button" class="button button-secondary button-small" data-action="add-history-ip">${icon("plus")}新增可信地址</button>`:""})}`;
   }
   function renderResolvers() {
     const rows=state.resolvers.map(r=>{const h=r.health||{};const rate=h.queries?Math.round((h.ok/h.queries)*100):null;return `<tr class="${r.enabled?"":"row-disabled"}"><td><div class="cell-main">${esc(r.name)}</div><div class="cell-sub">${r.enabled?"已启用":"已停用"}</div></td><td>${badge(r.role==="reference"?"low":"normal",r.role==="reference"?"独立参照":"企业 DNS")}${r.role==="reference"&&r.independent===false?'<div class="cell-sub">参照去重排除</div>':""}</td><td><span class="mono">${esc(r.address)}${r.transport==="doh"?"":`:${esc(r.port || 53)}`}</span>${r.transport==="doh"?`<div class="cell-sub mono">${esc(r.doh_url)}</div>`:""}</td><td><span class="baseline-source">${esc((r.transport || "udp").toUpperCase())}</span></td><td>${h.queries?`<span class="mono">${num(h.ok)}/${num(h.queries)}</span>${rate!==null?`<div class="cell-sub">${rate}% 成功 · ${h.avg_latency_ms!==null&&h.avg_latency_ms!==undefined?`${h.avg_latency_ms} ms`:"—"}</div>`:""}<div class="cell-sub">${esc(timeAgo(h.last_checked_at))}</div>`:'<span class="text-muted">暂无数据</span>'}</td><td>${isAdmin()?`<div class="table-actions"><button class="text-button" data-action="edit-resolver" data-id="${safeId(r.id)}">编辑</button><button class="text-button" data-action="toggle-resolver" data-id="${safeId(r.id)}">${r.enabled?"停用":"启用"}</button><button class="icon-button" data-action="delete-resolver" data-id="${safeId(r.id)}" aria-label="删除 ${esc(r.name)}">${icon("trash")}</button></div>`:'<span class="text-muted">只读</span>'}</td></tr>`;}).join("");
@@ -913,6 +915,37 @@
     const raw=JSON.stringify(o,null,2),rawLimited=raw.length>120000?`${raw.slice(0,120000)}\n…显示已截断，完整记录保存在数据库中。`:raw;
     $("#evidence-body").innerHTML=`${summary}${approve}${explainSection}${dnsSection}${refSection}${endpointSection}<section class="evidence-section"><details><summary>查看原始观测数据</summary><pre>${esc(rawLimited)}</pre></details></section>`;
   }
+  function openHistoryPicker(button) {
+    const targets=state.targets.map(t=>[t.id,t.domain]);
+    const resolvers=state.resolvers.filter(r=>r.role==="monitored").map(r=>[r.id,r.name]);
+    showModal("从历史解析新增可信地址",`<form data-form="history-ip">
+      <div class="modal-body">
+        <div class="form-grid">${selectField("target_id","域名",targets,button.dataset.target)}${selectField("resolver_id","DNS 服务器",resolvers,button.dataset.resolver)}</div>
+        <div class="history-options" aria-live="polite"></div>
+        ${field("expires_days","有效期（天）",90,{type:"number",required:true,min:1,max:365})}
+        <p>确认后，所选 IP 将在有效期内成为该域名在此 DNS 上的可信地址。</p>
+        <div class="form-error" role="alert" hidden></div>
+      </div>${formActions("确认加入可信地址")}</form>`);
+    loadHistoryOptions($('form[data-form="history-ip"]'));
+  }
+
+  async function loadHistoryOptions(form) {
+    const target=form.elements.target_id.value, resolver=form.elements.resolver_id.value;
+    const list=$(".history-options",form), submit=$('button[type="submit"]',form);
+    const status=document.createElement("p");
+    list.replaceChildren(status);
+    submit.disabled=true;
+    $(".form-error",form).hidden=true;
+    if(!target || !resolver){status.textContent="请先配置监控目标和企业 DNS。";return;}
+    status.textContent="正在读取历史解析…";
+    try {
+      const result=await api(`/api/baselines/history/${encodeURIComponent(target)}/${encodeURIComponent(resolver)}`);
+      if(!status.isConnected)return;
+      if(!result.items.length){status.textContent="近 24 小时内没有可加入的历史 IP。";return;}
+      list.innerHTML=`<fieldset><legend>历史解析 IP</legend>${result.items.map(item=>`<label class="history-choice"><input type="checkbox" name="history_ip" value="${esc(item.ip)}" data-observation="${safeId(item.observation_id)}"><span class="mono">${esc(item.ip)}</span><time datetime="${esc(item.checked_at)}">${esc(date(item.checked_at,true))}</time></label>`).join("")}</fieldset>`;
+    } catch(error){if(status.isConnected)status.textContent=error.message;}
+  }
+
   function renderBaselineReview(items, result = null) {
     const eligible = items.filter(item=>item.status==="eligible");
     const withinLimit = eligible.length <= 100;
@@ -968,6 +1001,24 @@
     button.disabled=true;errorBox.hidden=true;
     try {
       const data=new FormData(form),kind=form.dataset.form,id=form.dataset.id;
+      if(kind==="history-ip"){
+        const addresses=$$('input[name="history_ip"]:checked',form).map(input=>({ip:input.value,observation_id:Number(input.dataset.observation)}));
+        if(!addresses.length || addresses.length>100)throw new Error("每次请选择 1–100 个 IP。");
+        const target=data.get("target_id"), resolver=data.get("resolver_id");
+        const controls=$$("input,select",form);
+        controls.forEach(control=>{control.disabled=true;});
+        let result;
+        try {
+          result=await api(`/api/baselines/history/${encodeURIComponent(target)}/${encodeURIComponent(resolver)}`,{
+            method:"POST",body:JSON.stringify({addresses,expires_days:Number(data.get("expires_days"))})
+          });
+        } catch(error){
+          if(error.status===409 && form.isConnected)await loadHistoryOptions(form);
+          throw error;
+        } finally {controls.forEach(control=>{control.disabled=false;});}
+        if(form.isConnected && $("#modal").open)$("#modal").close();
+        toast(`已加入 ${num(result.approved)} 个可信地址。`);await refresh(true);return;
+      }
       if(kind==="revoke-baselines") {
         const ids=form.dataset.ids.split(",").map(Number);
         const result=await api("/api/baselines/revoke",{method:"POST",body:JSON.stringify(ids)});
@@ -1024,7 +1075,7 @@
         await refresh(true);return;
       }
       $("#modal").close();await refresh(true);
-    }catch(error){errorBox.textContent=error.message;errorBox.hidden=false;}finally{button.disabled=false;}
+    }catch(error){errorBox.textContent=error.message;errorBox.hidden=false;}finally{button.disabled=form.dataset.form==="history-ip" && !form.querySelector('input[name="history_ip"]:checked');}
   }
   function pollJob(jobId, domain) {
     if(jobId===undefined||jobId===null||state.jobs.has(String(jobId)))return;
@@ -1090,6 +1141,7 @@
     if(account?.open && !event.target.closest("#account-menu"))account.open=false;
     const button=event.target.closest("[data-action]");if(!button)return;
     if(account?.open && button.closest("#account-menu"))account.open=false;button.closest(".target-menu")?.hidePopover();const {action,id}=button.dataset;
+    if(action==="add-history-ip"){openHistoryPicker(button);return;}
     if(action==="open-alerts")navigate("alerts",{alert_status:"open",severity:""});else if(action==="review-high")navigate("alerts",{alert_status:"open",severity:"high"});else if(action==="unresolved-alerts")navigate("alerts",{alert_status:"unresolved",severity:""});else if(action==="review-observations")reviewBaseline({observation_ids:selectedObservationIds()},button);else if(action==="toggle-help")toggleHelp(button);else if(action==="clear-filters"){state.selectedObservations.clear();state.filters={target_id:"",severity:"",alert_status:"",signal:"",search:""};refresh(true);}else if(action==="view-targets")navigate("targets");else if(action==="view-candidates"){state.baselineTab="candidates";render();}else if(action==="refresh")refresh();else if(action==="navigate")navigate(button.dataset.view);else if(action==="primary")runPrimary();else if(action==="add-target")targetForm();else if(action==="edit-target")targetForm(id);else if(action==="add-user")userForm();else if(action==="edit-user")userForm(id);else if(action==="reset-password")resetPasswordForm(id);else if(action==="strategy")strategyDetails(id);else if(action==="baseline-tab"){state.baselineTab=button.dataset.tab||"ips";state.filters.search="";render();}else if(action==="add-resolver")resolverForm();else if(action==="edit-resolver")resolverForm(id);else if(action==="auth"){account?.querySelector("summary")?.focus();passwordForm();}else if(action==="logout")logout();else if(action==="test-email")testEmail(button);else if(action==="preview-email")previewEmail();else if(action==="detection-help")detectionHelp();else if(action==="refresh-ranges")refreshRanges(button);else if(action==="help")showHelp();else if(action==="close-modal")$("#modal").close();else if(action==="close-evidence")$("#evidence").close();else if(action==="evidence"){openEvidenceFrom(button);}else if(action==="alert-detail")alertDetail(id);else if(action==="review-candidates"){
       const addresses=visibleCandidates().filter(item=>state.selectedCandidates.has(candidateKey(item)))
         .map(({observation_id,ip})=>({observation_id,ip}));
@@ -1132,6 +1184,12 @@
   window.addEventListener("scroll", syncTargetMenu, {passive:true});
   document.addEventListener("submit",submitForm);
   document.addEventListener("change",event=>{
+    const historyForm=event.target.closest('form[data-form="history-ip"]');
+    if(historyForm){
+      if(event.target.matches("select"))loadHistoryOptions(historyForm);
+      if(event.target.name==="history_ip")$('button[type="submit"]',historyForm).disabled=!historyForm.querySelector('input[name="history_ip"]:checked');
+      return;
+    }
     if(event.target.matches("#select-observations")) {
       for(const input of $$("[data-observation-id]:enabled")) {
         input.checked=event.target.checked;

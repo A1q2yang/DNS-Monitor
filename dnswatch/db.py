@@ -906,9 +906,11 @@ class Database:
                 conn.execute("UPDATE notifications SET status='failed',attempts=attempts+1,last_error=? WHERE id=?",
                              ((error or "")[:1000], identifier))
 
-    def official_ranges(self, source: str) -> dict | None:
-        with self.connect() as conn:
-            row = conn.execute("SELECT * FROM official_ranges WHERE source=?", (source,)).fetchone()
+    def official_ranges(self, source: str, *, connection=None) -> dict | None:
+        if connection is None:
+            with self.connect() as conn:
+                return self.official_ranges(source, connection=conn)
+        row = connection.execute("SELECT * FROM official_ranges WHERE source=?", (source,)).fetchone()
         if not row:
             return None
         item = dict(row)
