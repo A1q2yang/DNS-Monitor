@@ -20,6 +20,7 @@
     plus: '<path d="M12 5v14M5 12h14"/>',
     close: '<path d="m6 6 12 12M6 18 18 6"/>',
     arrow: '<path d="M5 12h14m-5-5 5 5-5 5"/>',
+    back: '<path d="M19 12H5m6-6-6 6 6 6"/>',
     check: '<path d="m5 12 4 4L19 6"/>',
     clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
     activity: '<path d="M2 12h5l3-8 4 16 3-8h5"/>',
@@ -60,6 +61,7 @@
     loaded: false,
     evidence: null,
     jobs: new Set(),
+    history: [],
     filters: { target_id: "", severity: "", alert_status: "", signal: "", search: "" },
   };
 
@@ -488,7 +490,10 @@
       empty(state.filters.search ? "无匹配目标" : "暂无监控目标", "", { icon: "globe", ...emptyAction }),
       "target-table"
     );
-    return workerWarning() + panel("", searchFilter("搜索域名", `${num(state.targets.filter(t => t.enabled).length)} / ${num(state.targets.length)} 启用`) + targetTable);
+    const enabledMeta = `${num(state.targets.filter(t => t.enabled).length)} / ${num(state.targets.length)} 启用`;
+    return workerWarning() + panel("监控域名", targetTable, {
+      tools: `<div class="panel-tools"><span class="subtle">${esc(enabledMeta)}</span>${inlineSearch("搜索域名")}</div>`,
+    });
   }
 
   function positionTargetMenu(menu, rect = menu.previousElementSibling.getBoundingClientRect()) {
@@ -500,8 +505,8 @@
     menu.style.maxHeight = Math.max(0, (openDown ? below : rect.top) - 12) + "px";
   }
 
-  function searchFilter(placeholder, meta = "") {
-    return `<div class="filters">${meta ? `<span class="subtle">${esc(meta)}</span>` : ""}<div class="filter-field filter-search"><label for="search-filter">搜索</label><input id="search-filter" aria-label="搜索" data-filter="search" type="search" placeholder="${esc(placeholder)}" value="${esc(state.filters.search)}" autocomplete="off"></div></div>`;
+  function inlineSearch(placeholder) {
+    return `<div class="inline-search"><input id="search-filter" aria-label="搜索" data-filter="search" type="search" placeholder="${esc(placeholder)}" value="${esc(state.filters.search)}" autocomplete="off"></div>`;
   }
 
   function severityOptions(selected) {
@@ -529,6 +534,7 @@
   function renderObservations() {
     const items = visibleObservations();
     const bulk = isAdmin() ? `<div class="observation-bulk">
+      <span class="toolbar-divider" aria-hidden="true"></span>
       <label><input id="select-observations" type="checkbox"${items.some(o => o.ips?.length) ? "" : " disabled"}>全选</label>
       <button type="button" id="review-observations" class="button button-secondary button-small" data-action="review-observations" disabled>批量批准为可信地址</button>
       <span id="observation-selection" role="status"></span>
@@ -537,9 +543,10 @@
       <div class="filter-field"><label for="target-filter">域名</label><select id="target-filter" data-filter="target_id">${targetOptions(state.filters.target_id)}</select></div>
       <div class="filter-field"><label for="severity-filter">判定</label><select id="severity-filter" data-filter="severity">${severityOptions(state.filters.severity)}</select></div>
       <div class="filter-field"><label for="signal-filter">信号</label><select id="signal-filter" data-filter="signal"><option value="">全部</option>${[["dns_fail", "DNS 异常"], ["tls_fail", "TLS 异常"], ["content_fail", "内容异常"], ["official_fail", "官方段越界"], ["skipped", "含跳过地址"], ["candidate", "含基线候选"]].map(([value, label]) => `<option value="${value}"${state.filters.signal === value ? " selected" : ""}>${label}</option>`).join("")}</select></div>
-      <span class="filter-status-count">${num(items.length)} 条</span>
+      <span class="subtle">${num(items.length)} 条</span>
+      ${bulk}
     </div>`;
-    return `${workerWarning()}${panel("", `${filters}${bulk}${table(observationHeaders, observationRows(items, isAdmin()), empty("暂无匹配记录", "", { icon: "layers", action: "clear-filters", button: "清除筛选" }), "result-table observation-table")}`)}`;
+    return `${workerWarning()}${panel("", `${filters}${table(observationHeaders, observationRows(items, isAdmin()), empty("暂无匹配记录", "", { icon: "layers", action: "clear-filters", button: "清除筛选" }), "result-table observation-table")}`)}`;
   }
 
   function selectedObservationIds() {
@@ -665,20 +672,20 @@
 
   function renderBaselines() {
     const tabs = [["ips", "IP 基线"], ["official", "官方地址段"], ["candidates", `候选地址${state.candidates.length ? ` (${state.candidates.length})` : ""}`]];
-    const tabBar = `<div class="tabs">${tabs.map(([key, label]) => `<button type="button" class="tab-button${state.baselineTab === key ? " active" : ""}" data-action="baseline-tab" data-tab="${key}">${label}</button>`).join("")}</div>`;
+    const tabsMarkup = `<div class="tabs">${tabs.map(([key, label]) => `<button type="button" class="tab-button${state.baselineTab === key ? " active" : ""}" data-action="baseline-tab" data-tab="${key}">${label}</button>`).join("")}</div>`;
 
     if (state.baselineTab === "official") {
       const range = state.ranges.find(item => item.source === "microsoft365") || {};
-      const body = `<div class="settings-form">
+      const header = `<div class="tabs-bar">${tabsMarkup}${isAdmin() ? '<div class="panel-tools"><button type="button" class="button button-secondary button-small" data-action="refresh-ranges">立即同步</button></div>' : ""}</div>`;
+      const body = `<div class="settings-card-body">
         <div class="evidence-kv">
           <dt>来源</dt><dd>Microsoft 365 ${infoHelp("官方地址段", "厂商公布的地址范围仅用于越界比对，不会自动写入可信基线。")}</dd>
           <dt>CIDR 数量</dt><dd class="mono">${range.count ? num(range.count) : "未同步"}</dd>
           <dt>最近同步</dt><dd class="mono">${esc(range.fetched_at ? date(range.fetched_at, true) : "—")}</dd>
           <dt>状态</dt><dd>${range.stale ? badge("medium", "已过期") : badge("normal", "有效")}</dd>
         </div>
-        ${isAdmin() ? '<div class="form-actions"><button type="button" class="button button-secondary" data-action="refresh-ranges">立即同步</button></div>' : ""}
       </div>`;
-      return panel("", `${tabBar}${body}`);
+      return panel("", `${header}${body}`);
     }
 
     if (state.baselineTab === "candidates") {
@@ -692,10 +699,11 @@
         <td>${item.official?.status === "pass" ? '<span class="signal-chip signal-pass">官方段</span>' : item.official?.status === "fail" ? '<span class="signal-chip signal-fail">越界</span>' : '<span class="text-muted">—</span>'}</td>
         <td><div class="table-actions">${isAdmin() ? `<button class="text-button" data-action="approve-baseline" data-id="${safeId(item.observation_id)}" data-ip="${esc(item.ip)}">批准为可信</button>` : '<span class="text-muted">只读</span>'}</div></td>
       </tr>`).join("");
-      const footer = isAdmin() && items.length
-        ? `<div class="table-footer"><span>${num(items.length)} 个候选</span><button type="button" class="button button-secondary button-small" data-action="review-candidates"${items.some(item => state.selectedCandidates.has(candidateKey(item))) ? "" : " disabled"}>核对所选</button></div>`
+      const reviewBtn = isAdmin() && items.length
+        ? `<button type="button" class="button button-secondary button-small" data-action="review-candidates"${items.some(item => state.selectedCandidates.has(candidateKey(item))) ? "" : " disabled"}>核对所选</button>`
         : "";
-      return panel("", `${tabBar}${searchFilter("搜索域名或 IP")}${table([...(isAdmin() ? ["选择"] : []), "域名 / DNS", "候选地址", "时间", "等级", "官方段", "操作"], rows, empty("暂无候选地址", "", { icon: "shield" }), "actions-end")}${footer}`);
+      const header = `<div class="tabs-bar">${tabsMarkup}<div class="panel-tools">${inlineSearch("搜索域名或 IP")}${reviewBtn}</div></div>`;
+      return panel("", `${header}${table([...(isAdmin() ? ["选择"] : []), "域名 / DNS", "候选地址", "时间", "等级", "官方段", "操作"], rows, empty("暂无候选地址", "", { icon: "shield" }), "actions-end")}`);
     }
 
     const items = state.baselines.filter(b => !state.filters.search || `${b.domain} ${b.ip}`.toLowerCase().includes(state.filters.search.toLowerCase()));
@@ -728,10 +736,11 @@
       </tr>`;
     }).join("");
 
-    const topTools = isAdmin()
-      ? `<button type="button" class="button button-secondary button-small" data-action="add-history-ip">${icon("plus")}新增可信地址</button>`
+    const addBtn = isAdmin()
+      ? `<button type="button" class="button button-primary button-small" data-action="add-history-ip">${icon("plus")}新增可信地址</button>`
       : "";
-    return panel("可信地址", `${tabBar}${searchFilter("搜索域名或 IP")}${table(["域名 / DNS", "可信地址", "来源", "加入时间", "有效期至", "操作"], rows, empty(state.filters.search ? "无匹配基线" : "暂无可信基线", "", { icon: "shield", action: state.filters.search ? "clear-filters" : "view-candidates", button: state.filters.search ? "清除筛选" : "查看候选地址" }), "actions-end")}`, { tools: topTools });
+    const header = `<div class="tabs-bar">${tabsMarkup}<div class="panel-tools">${inlineSearch("搜索域名或 IP")}${addBtn}</div></div>`;
+    return panel("", `${header}${table(["域名 / DNS", "可信地址", "来源", "加入时间", "有效期至", "操作"], rows, empty(state.filters.search ? "无匹配基线" : "暂无可信基线", "", { icon: "shield", action: state.filters.search ? "clear-filters" : "view-candidates", button: state.filters.search ? "清除筛选" : "查看候选地址" }), "actions-end")}`);
   }
 
   function renderResolvers() {
@@ -810,15 +819,24 @@
       </form>`;
 
     const range = state.ranges.find(item => item.source === "microsoft365") || {};
-    const rangePanel = panel("官方地址段", `<div class="settings-form">
-      <div class="evidence-kv">
-        <dt>来源</dt><dd>Microsoft 365</dd>
-        <dt>CIDR</dt><dd class="mono">${range.count ? `${num(range.count)} 条` : "未同步"}</dd>
-        <dt>最近同步</dt><dd class="mono">${esc(range.fetched_at ? date(range.fetched_at, true) : "—")}</dd>
-        <dt>状态</dt><dd>${range.stale ? badge("medium", "已过期") : badge("normal", "有效")}</dd>
+    const rangePanel = panel("官方地址段", `<div class="settings-card-body">
+      <div class="policy-summary">
+        <div class="policy-row"><span>数据源</span><strong>Microsoft 365</strong></div>
+        <div class="policy-row"><span>CIDR 数量</span><strong class="mono">${range.count ? `${num(range.count)} 条` : "未同步"}</strong></div>
+        <div class="policy-row"><span>最近同步</span><strong class="mono">${esc(range.fetched_at ? date(range.fetched_at, true) : "—")}</strong></div>
+        <div class="policy-row"><span>状态</span><strong>${range.stale ? badge("medium", "已过期") : badge("normal", "有效")}</strong></div>
       </div>
-      <div class="form-actions"><button type="button" class="button button-secondary" data-action="refresh-ranges">立即同步</button></div>
-    </div>`);
+    </div>`, { tools: '<button type="button" class="button button-secondary button-small" data-action="refresh-ranges">立即同步</button>' });
+
+    const policy = state.dashboard?.alert_policy || { confirmations: 2, high_recovery_references: 2 };
+    const rulesPanel = panel("检测规则", `<div class="settings-card-body">
+      <div class="policy-summary">
+        <div class="policy-row"><span>低 / 中危与故障</span><strong>连续 ${num(policy.confirmations)} 次异常触发</strong></div>
+        <div class="policy-row"><span>高危疑似污染</span><strong>单次立即触发</strong></div>
+        <div class="policy-row"><span>自动恢复条件</span><strong>连续 ${num(policy.confirmations)} 次正常（高危需 ${num(policy.high_recovery_references)} 个参照）</strong></div>
+        <div class="policy-row"><span>邮件通知触发</span><strong>新建或升级时入队</strong></div>
+      </div>
+    </div>`, { tools: '<button type="button" class="button button-secondary button-small" data-action="detection-help">完整判定逻辑</button>' });
 
     const notifications = state.notifications || [];
     const notificationRows = notifications.map(item => `<tr>
@@ -831,8 +849,7 @@
     </tr>`).join("");
     const queueState = state.smtp?.settings && !s.enabled ? '<span class="smtp-queue-state">自动发送已关闭</span>' : "";
     const notificationPanel = panel("通知队列", table(["时间", "域名", "事件", "等级", "状态", "尝试"], notificationRows, empty("暂无通知记录", "", { icon: "bell", compact: true })), { tools: queueState });
-    const rulesPanel = panel("检测规则", "", { tools: '<button type="button" class="button button-secondary button-small" data-action="detection-help">查看判定逻辑</button>' });
-    return `${workerWarning()}<div class="settings-grid">${panel("", smtpForm)}${notificationPanel}${rangePanel}${rulesPanel}</div>`;
+    return `${workerWarning()}<div class="settings-grid">${panel("", smtpForm)}<div class="settings-secondary">${rangePanel}${rulesPanel}</div>${notificationPanel}</div>`;
   }
 
   function renderUsers() {
@@ -848,9 +865,9 @@
         ? '<button class="text-button" data-action="auth">修改密码</button>'
         : `<button class="text-button" data-action="edit-user" data-id="${safeId(u.id)}">编辑</button><button class="text-button" data-action="reset-password" data-id="${safeId(u.id)}">重置密码</button><button class="text-button" data-action="toggle-user" data-id="${safeId(u.id)}">${u.enabled ? "停用" : "启用"}</button><button class="text-button danger" data-action="delete-user" data-id="${safeId(u.id)}">删除</button>`}</div></td>
     </tr>`).join("");
-    return panel("用户账号", searchFilter("搜索用户名") + table(["用户名", "角色", "状态", "创建时间", "最近登录", "操作"], rows, empty("暂无用户", "", { icon: "key", action: "add-user", button: "添加用户" }), "actions-end"), {
+    return panel("用户账号", table(["用户名", "角色", "状态", "创建时间", "最近登录", "操作"], rows, empty("暂无用户", "", { icon: "key", action: "add-user", button: "添加用户" }), "actions-end"), {
       help: "系统至少保留一个启用的管理员。停用、修改角色或重置密码会立即失效该账号的全部会话。",
-      tools: `<button class="button button-primary button-small" data-action="add-user">${icon("plus")}添加用户</button>`,
+      tools: `<div class="panel-tools">${inlineSearch("搜索用户名")}<button class="button button-primary button-small" data-action="add-user">${icon("plus")}添加用户</button></div>`,
     });
   }
 
@@ -953,6 +970,8 @@
     $("#alert-count").hidden = !open;
     const online = !!state.dashboard?.worker?.online;
     updateConnection(online ? "采集在线" : "采集离线", online);
+    const backBtn = $("#back-button");
+    if (backBtn) backBtn.hidden = !state.history.length && state.view === "overview";
   }
 
   function updateConnection(label, online) {
@@ -1016,7 +1035,7 @@
     }
   }
 
-  function navigate(view, filters = {}) {
+  function navigate(view, filters = {}, options = {}) {
     if (!names[view]) view = "overview";
     if (!isAdmin() && (view === "settings" || view === "users")) view = "overview";
     const changed = state.view !== view;
@@ -1027,16 +1046,32 @@
       }
       state.smtpDirty = false;
     }
+    if (changed && !options.fromBack) {
+      state.history.push({ view: state.view, filters: { ...state.filters } });
+      if (state.history.length > 30) state.history.shift();
+    }
     state.view = view;
     state.filters.search = "";
     if (changed) { state.filters.severity = ""; state.filters.signal = ""; state.selectedObservations.clear(); }
     Object.assign(state.filters, filters);
-    if (location.hash !== `#${view}`) history.replaceState(null, "", `#${view}`);
+    if (location.hash !== `#${view}`) {
+      if (!options.fromBack && typeof history.pushState === "function") history.pushState(null, "", `#${view}`);
+      else history.replaceState(null, "", `#${view}`);
+    }
     const fromMobileNavigation = $("#sidebar").classList.contains("open");
     setMobileNavigation(false);
     if (fromMobileNavigation) $("#main").focus();
     if (state.loaded) render();
     refresh(true);
+  }
+
+  function goBack() {
+    if (state.history.length) {
+      const prev = state.history.pop();
+      navigate(prev.view, prev.filters, { fromBack: true });
+    } else if (state.view !== "overview") {
+      navigate("overview", {}, { fromBack: true });
+    }
   }
 
   function showModal(title, content) {
@@ -1735,6 +1770,7 @@
     else if (action === "view-targets") navigate("targets");
     else if (action === "view-candidates") { state.baselineTab = "candidates"; render(); }
     else if (action === "refresh") refresh();
+    else if (action === "back") goBack();
     else if (action === "navigate") navigate(button.dataset.view);
     else if (action === "primary") runPrimary();
     else if (action === "add-target") targetForm();
@@ -1872,7 +1908,19 @@
     if (event.key === "Escape" && !event.defaultPrevented && $("#sidebar").classList.contains("open")) setMobileNavigation(false, true);
   });
 
-  window.addEventListener("hashchange", () => navigate(location.hash.slice(1)));
+  function enableBackdropClose(dialog) {
+    if (!dialog) return;
+    let downOnBackdrop = false;
+    dialog.addEventListener("pointerdown", event => { downOnBackdrop = event.target === dialog; });
+    dialog.addEventListener("click", event => {
+      if (downOnBackdrop && event.target === dialog && dialog.open) dialog.close();
+      downOnBackdrop = false;
+    });
+  }
+  enableBackdropClose($("#modal"));
+  enableBackdropClose($("#evidence"));
+
+  window.addEventListener("hashchange", () => navigate(location.hash.slice(1), {}, { fromBack: true }));
   document.addEventListener("visibilitychange", () => { if (!document.hidden && !$("#modal").open) refresh(true); });
   fillIcons();
 

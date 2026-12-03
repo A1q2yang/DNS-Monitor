@@ -432,9 +432,10 @@ svg {
 }
 
 .workspace {
-  max-width: 1440px;
-  margin: 0 auto;
-  padding: 28px clamp(20px, 3vw, 40px) 48px;
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 24px clamp(20px, 2.4vw, 36px) 44px;
 }
 
 .page-heading {
@@ -442,14 +443,29 @@ svg {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 24px;
+  margin-bottom: 20px;
 }
 
 .page-identity {
   display: flex;
-  align-items: baseline;
-  gap: 12px;
+  align-items: center;
+  gap: 10px;
   flex-wrap: wrap;
+}
+
+.back-button {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--control-line);
+  background: var(--surface);
+  color: var(--secondary);
+  box-shadow: var(--shadow-sm);
+}
+
+.back-button:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: var(--control-hover);
+  color: var(--ink);
 }
 
 h1 {
@@ -751,8 +767,9 @@ h1 {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 16px 20px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 13px 18px;
   border-bottom: 1px solid var(--line-subtle);
 }
 
@@ -761,6 +778,61 @@ h1 {
   align-items: center;
   gap: 6px;
   min-width: 0;
+}
+
+.panel-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-inline-start: auto;
+}
+
+.inline-search {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.inline-search input {
+  height: 32px;
+  width: 210px;
+  padding: 0 10px;
+  border: 1px solid var(--control-line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  transition: border-color 120ms var(--ease), width 140ms var(--ease);
+}
+
+.inline-search input:hover {
+  border-color: var(--control-hover);
+}
+
+.inline-search input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+  outline: none;
+}
+
+.tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.tabs-bar .tabs {
+  padding: 0;
+  border-bottom: 0;
+}
+
+.tabs-bar .panel-tools {
+  padding: 8px 0;
 }
 
 .panel-heading h2 {
@@ -1559,10 +1631,18 @@ tbody tr:focus-within:not(.empty-row) {
 
 .observation-bulk {
   flex-wrap: wrap;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--line-subtle);
-  background: var(--surface-subtle);
+  gap: 8px 10px;
+  padding: 0;
+  border-bottom: 0;
+  background: transparent;
   font-size: 13px;
+  margin-inline-start: auto;
+}
+
+.toolbar-divider {
+  width: 1px;
+  height: 18px;
+  background: var(--line);
 }
 
 .observation-bulk input,
@@ -2084,7 +2164,57 @@ tbody tr:focus-within:not(.empty-row) {
 
 .settings-grid {
   display: grid;
-  gap: 18px;
+  gap: 16px;
+}
+
+.settings-secondary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+.settings-secondary > .panel {
+  margin-bottom: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.settings-card-body {
+  padding: 16px 20px;
+  flex: 1;
+}
+
+.policy-summary {
+  display: grid;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--secondary);
+}
+
+.policy-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line-subtle);
+}
+
+.policy-row:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.policy-row span {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.policy-row strong {
+  color: var(--ink);
+  font-weight: 550;
+  text-align: end;
 }
 
 .settings-form {
@@ -2676,6 +2806,20 @@ tbody tr:focus-within:not(.empty-row) {
   display: inline-flex;
 }
 
+@media (min-width: 1600px) {
+  .overview-columns {
+    grid-template-columns: minmax(0, 1.85fr) minmax(360px, 1fr);
+  }
+
+  .ip-list {
+    max-width: 380px;
+  }
+
+  .reason-preview {
+    max-width: 520px;
+  }
+}
+
 @media (max-width: 1120px) {
   .overview-columns {
     grid-template-columns: minmax(0, 1.35fr) minmax(260px, 1fr);
@@ -2687,7 +2831,8 @@ tbody tr:focus-within:not(.empty-row) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .overview-columns {
+  .overview-columns,
+  .settings-secondary {
     grid-template-columns: minmax(0, 1fr);
   }
 
