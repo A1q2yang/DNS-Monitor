@@ -35,8 +35,43 @@ ASSETS = Path(__file__).parent
 SESSION_COOKIE = "dnswatch_session"
 LOGIN_WINDOW_SECONDS = 900
 LOGIN_MAX_FAILURES = 5
+LOGIN_IP_MAX_FAILURES = 20
 DUMMY_PASSWORD_HASH = hash_password("dnswatch-dummy-password")
 log = logging.getLogger(__name__)
+
+
+def _parse_trusted_proxies(values: tuple[str, ...]) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    networks = []
+    for raw in values:
+        try:
+            networks.append(ipaddress.ip_network(raw.strip(), strict=False))
+        except ValueError:
+            log.warning("忽略无效的 DNSWATCH_TRUSTED_PROXIES 配置：%s", raw)
+    return tuple(networks)
+
+
+def _client_ip(request: Request, trusted_networks: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]) -> str:
+    peer = request.client.host if request.client else ""
+    if not peer or not trusted_networks:
+        return peer
+    try:
+        peer_addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not any(peer_addr in net for net in trusted_networks):
+        return peer
+    forwarded = request.headers.get("x-forwarded-for", "")
+    if not forwarded:
+        return peer
+    hops = [part.strip() for part in forwarded.split(",") if part.strip()]
+    for hop in reversed(hops):
+        try:
+            addr = ipaddress.ip_address(hop)
+        except ValueError:
+            return peer
+        if not any(addr in net for net in trusted_networks):
+            return str(addr)
+    return peer
 
 
 def _approval_blocker(database: Database, conn, item: dict, ip: str, latest_id: int | None = None) -> str | None:
@@ -141,6 +176,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="DNS Monitor · DNS 安全监控", version="0.1.0", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.db = database
     app.state.settings = settings
+    trusted_proxies = _parse_trusted_proxies(settings.trusted_proxies)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(settings.allowed_hosts), www_redirect=False)
     templates = Jinja2Templates(directory=str(ASSETS / "templates"))
     # A release must load matching templates and scripts, including after a cached visit.
@@ -253,13 +289,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/auth/login")
     def login(body: LoginInput, request: Request, response: Response):
-        ip = request.client.host if request.client else ""
+        ip = _client_ip(request, trusted_proxies)
         username = body.username.strip()[:64]
         try:
             username = normalize_username(username)
         except ValueError:
             pass
-        if database.recent_failures(username, ip, LOGIN_WINDOW_SECONDS) >= LOGIN_MAX_FAILURES:
+        user_failures, ip_failures = database.recent_failure_counts(username, ip, LOGIN_WINDOW_SECONDS)
+        if user_failures >= LOGIN_MAX_FAILURES or ip_failures >= LOGIN_IP_MAX_FAILURES:
             raise HTTPException(429, "登录失败次数过多，请 15 分钟后再试", headers={"Retry-After": "900"})
         user = database.find_user(username)
         active = bool(user and user.get("enabled", 1))

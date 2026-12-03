@@ -6,6 +6,8 @@ if [ ! -x .venv/bin/python ]; then
     echo '请先安装：python3 -m venv .venv && .venv/bin/python -m pip install -r requirements.txt' >&2
     exit 1
 fi
+# Initialize SQLite WAL schema before starting concurrent worker and web processes.
+.venv/bin/python -c 'from dnswatch.config import Settings; from dnswatch.db import Database; Database(Settings.from_env().db_path).initialize()'
 .venv/bin/python -m dnswatch worker &
 dnswatch_worker_pid=$!
 cleanup() {

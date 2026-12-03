@@ -25,10 +25,13 @@ class Settings:
     public_url: str = "http://127.0.0.1:8765"
     smtp_password: str = ""
     range_max_age_hours: int = 24
+    trusted_proxies: tuple[str, ...] = ()
+    retention_days: int = 90
 
     @classmethod
     def from_env(cls) -> "Settings":
         hosts = os.getenv("DNSWATCH_ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]")
+        proxies = os.getenv("DNSWATCH_TRUSTED_PROXIES", "")
         return cls(
             db_path=Path(os.getenv("DNSWATCH_DB", "data/dnswatch.db")).expanduser().resolve(),
             token=os.getenv("DNSWATCH_TOKEN", ""),
@@ -42,4 +45,6 @@ class Settings:
             public_url=os.getenv("DNSWATCH_PUBLIC_URL", "http://127.0.0.1:8765").strip() or "http://127.0.0.1:8765",
             smtp_password=os.getenv("DNSWATCH_SMTP_PASSWORD", ""),
             range_max_age_hours=max(1, min(int(os.getenv("DNSWATCH_RANGE_MAX_AGE_HOURS", "24")), 168)),
+            trusted_proxies=tuple(p.strip() for p in proxies.split(",") if p.strip()),
+            retention_days=max(0, min(int(os.getenv("DNSWATCH_RETENTION_DAYS", "90")), 3650)),
         )

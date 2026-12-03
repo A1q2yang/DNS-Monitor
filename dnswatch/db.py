@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import sqlite3
+import time
 from uuid import uuid4
 
 from .incidents import ALERT_RANK, DEFAULT_CONFIRMATIONS, advance_alert
@@ -181,8 +182,21 @@ class Database:
 
     def initialize(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        for attempt in range(25):
+            try:
+                self._initialize_once()
+                return
+            except sqlite3.OperationalError as exc:
+                message = str(exc).lower()
+                if attempt == 24 or ("locked" not in message and "busy" not in message):
+                    raise
+                time.sleep(0.05 * (attempt + 1) if attempt < 4 else 0.2)
+
+    def _initialize_once(self):
         with self.connect() as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
+            mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            if mode != "wal":
+                conn.execute("PRAGMA journal_mode=WAL")
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version > 2:
                 raise RuntimeError("数据库版本高于此程序版本，请升级程序")
@@ -406,6 +420,19 @@ class Database:
             return conn.execute("SELECT count(*) FROM login_attempts WHERE (username=? OR ip=?) AND success=0 AND created_at>?",
                                 (username[:64], ip[:64], after(-window_seconds))).fetchone()[0]
 
+    def recent_failure_counts(self, username: str, ip: str, window_seconds: int = 900) -> tuple[int, int]:
+        cutoff = after(-window_seconds)
+        with self.connect() as conn:
+            user_count = conn.execute(
+                "SELECT count(*) FROM login_attempts WHERE username=? AND success=0 AND created_at>?",
+                (username[:64], cutoff),
+            ).fetchone()[0]
+            ip_count = conn.execute(
+                "SELECT count(*) FROM login_attempts WHERE ip=? AND success=0 AND created_at>?",
+                (ip[:64], cutoff),
+            ).fetchone()[0] if ip else 0
+        return user_count, ip_count
+
     @staticmethod
     def decode(row):
         if row is None:
@@ -528,11 +555,30 @@ class Database:
 
     def enqueue_due(self):
         stamp = now_utc()
-        for target in self.list_config("targets"):
-            if target["enabled"] and (not target["next_scan_at"] or target["next_scan_at"] <= stamp):
-                self.enqueue(target["id"], "scheduled")
-                with self.connect() as conn:
-                    conn.execute("UPDATE targets SET next_scan_at=? WHERE id=?", (after(target["interval_seconds"], stamp), target["id"]))
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            due = conn.execute(
+                "SELECT id, interval_seconds FROM targets "
+                "WHERE archived=0 AND enabled=1 AND (next_scan_at IS NULL OR next_scan_at<=?)",
+                (stamp,),
+            ).fetchall()
+            if not due:
+                return
+            active_targets = {
+                row[0] for row in conn.execute("SELECT target_id FROM jobs WHERE status IN ('queued','running')")
+            }
+            for target in due:
+                target_id = target["id"]
+                if target_id not in active_targets:
+                    conn.execute(
+                        "INSERT INTO jobs(id,target_id,status,trigger,created_at) VALUES(?,?,'queued','scheduled',?)",
+                        (uuid4().hex, target_id, stamp),
+                    )
+                    active_targets.add(target_id)
+                conn.execute(
+                    "UPDATE targets SET next_scan_at=? WHERE id=?",
+                    (after(target["interval_seconds"], stamp), target_id),
+                )
 
     def claim_job(self, owner: str | None = None) -> dict | None:
         with self.connect() as conn:
@@ -1049,6 +1095,46 @@ class Database:
         return {"summary": summary, "activity": [dict(row) for row in rows], "recent_observations": self.observations(limit=8), "alerts": self.alerts(status="open", limit=6, confirmations=confirmations), "worker": self.worker_status(), "learning_days": 30,
                 "signal_coverage": self.signal_coverage(), "signal_trends": self.signal_trends(),
                 "notifications_pending": notifications_pending}
+
+    def prune_observations(self, retention_days: int, keep_per_pair: int = 10) -> dict:
+        if retention_days <= 0:
+            return {"observations": 0, "jobs": 0, "notifications": 0}
+        cutoff = after(-retention_days * 86400)
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            deleted_obs = conn.execute(
+                """
+                DELETE FROM observations
+                WHERE checked_at < ?
+                  AND id NOT IN (
+                      SELECT id FROM (
+                          SELECT id, ROW_NUMBER() OVER (
+                              PARTITION BY target_id, resolver_id
+                              ORDER BY checked_at DESC, id DESC
+                          ) AS rn
+                          FROM observations
+                      ) WHERE rn <= ?
+                  )
+                  AND id NOT IN (SELECT observation_id FROM baselines WHERE observation_id IS NOT NULL)
+                  AND id NOT IN (SELECT observation_id FROM alerts WHERE observation_id IS NOT NULL)
+                  AND id NOT IN (SELECT trigger_observation_id FROM alerts WHERE trigger_observation_id IS NOT NULL)
+                  AND id NOT IN (SELECT peak_observation_id FROM alerts WHERE peak_observation_id IS NOT NULL)
+                  AND id NOT IN (SELECT recovery_observation_id FROM alerts WHERE recovery_observation_id IS NOT NULL)
+                """,
+                (cutoff, max(1, keep_per_pair)),
+            ).rowcount
+            deleted_jobs = conn.execute(
+                "DELETE FROM jobs WHERE status IN ('done','failed') AND finished_at IS NOT NULL AND finished_at < ?",
+                (cutoff,),
+            ).rowcount
+            deleted_notifications = conn.execute(
+                "DELETE FROM notifications WHERE status != 'pending' AND created_at < ?",
+                (cutoff,),
+            ).rowcount
+        if deleted_obs or deleted_jobs or deleted_notifications:
+            with self.connect() as conn:
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        return {"observations": deleted_obs, "jobs": deleted_jobs, "notifications": deleted_notifications}
 
     def backup(self, destination: str | Path):
         destination = Path(destination)

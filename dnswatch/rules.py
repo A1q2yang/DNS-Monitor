@@ -446,12 +446,15 @@ def evaluate(target: dict, monitored: dict, references: list[dict],
         if not networks:
             official_signal = "unknown"
         else:
-            versions = {network.version for network in networks}
+            networks_by_version = {4: [], 6: []}
+            for network in networks:
+                networks_by_version[network.version].append(network)
             for ip in observed:
                 address = ipaddress.ip_address(ip)
-                if address.version not in versions:
+                family_nets = networks_by_version[address.version]
+                if not family_nets:
                     continue
-                if not any(address in network for network in networks if network.version == address.version):
+                if not any(address in network for network in family_nets):
                     outside_official.add(ip)
             official_signal = "fail" if outside_official else "pass"
 

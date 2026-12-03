@@ -15,6 +15,7 @@ import ssl
 import time
 import unicodedata
 import zlib
+from collections import Counter
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
@@ -518,10 +519,11 @@ def _simhash64(value: str) -> str:
     if len(value) < 4:
         return "0" * 16
     weights = [0] * 64
-    for index in range(len(value) - 3):
-        digest = int.from_bytes(hashlib.blake2b(value[index:index + 4].encode("utf-8"), digest_size=8).digest(), "big")
+    counts = Counter(value[index:index + 4] for index in range(len(value) - 3))
+    for shingle, weight in counts.items():
+        digest = int.from_bytes(hashlib.blake2b(shingle.encode("utf-8"), digest_size=8).digest(), "big")
         for bit in range(64):
-            weights[bit] += 1 if digest & (1 << bit) else -1
+            weights[bit] += weight if digest & (1 << bit) else -weight
     result = 0
     for bit, weight in enumerate(weights):
         if weight >= 0:
@@ -607,6 +609,56 @@ def _empty_endpoint(ip: str, domain: str, path: str) -> dict:
                         "body_sha256": None, "status_code": None, "truncated": False, "kind": None, "fingerprint": None}}
 
 
+def _extract_response_content(response: dict, domain: str, final_url: str,
+                              allowed_redirects: set[str]) -> tuple[dict, list[str]]:
+    """CPU-bound HTML/text parsing and fingerprinting, run off the event loop."""
+    body = response["body"]
+    content_type = response["headers"].get("content-type", "")
+    kind = _content_kind(content_type)
+    updates: dict = {"body_sha256": hashlib.sha256(body).hexdigest()}
+    extra_redirects: list[str] = []
+    if response["truncated"]:
+        if kind == "html":
+            features = _PageFeatures(final_url)
+            features.feed(_decode_text(body, content_type))
+            fingerprint = _fingerprint("html", response, features, text=" ".join(features.text), final_url=final_url)
+        elif kind == "text":
+            fingerprint = _fingerprint("text", response, text=_decode_text(body, content_type), final_url=final_url)
+        else:
+            fingerprint = _fingerprint("other", response, final_url=final_url)
+        updates.update(kind=kind, fingerprint=fingerprint,
+                       reason="页面超过采集大小限制，不能判断内容是否匹配", reason_code="body_limit")
+        return updates, extra_redirects
+    if response["status"] < 200 or response["status"] >= 300:
+        updates.update(kind="other", fingerprint=_fingerprint("other", response, final_url=final_url),
+                       reason=f"HTTP {response['status']}；可能是 WAF 或可用性故障", reason_code="http_status")
+        return updates, extra_redirects
+    if kind == "other":
+        updates.update(kind="other", fingerprint=_fingerprint("other", response, final_url=final_url),
+                       reason="响应不是 HTML 或文本，未进行内容特征判断", reason_code="not_html")
+        return updates, extra_redirects
+    decoded = _decode_text(body, content_type)
+    if kind == "text":
+        normalised = _normalise(decoded)[:32768]
+        updates.update(status="pass", reason="文本响应采集完成", reason_code="fetched_text",
+                       title="", text=normalised, kind="text",
+                       fingerprint=_fingerprint("text", response, text=normalised, final_url=final_url))
+        return updates, extra_redirects
+    features = _PageFeatures(final_url)
+    features.feed(decoded)
+    visible = _normalise(" ".join(features.text))[:32768]
+    fingerprint = _fingerprint("html", response, features, text=visible, final_url=final_url)
+    updates.update(status="pass", reason="HTTPS 页面采集完成", reason_code="fetched",
+                   title=_normalise(" ".join(features.title))[:512], text=visible,
+                   script_hosts=fingerprint["html"]["script_hosts"], form_hosts=fingerprint["html"]["form_hosts"],
+                   link_hosts=fingerprint["html"]["link_hosts"], img_hosts=fingerprint["html"]["img_hosts"],
+                   kind="html", fingerprint=fingerprint)
+    extra_redirects = sorted(features.redirect_hosts)
+    if features.redirect_hosts - {domain} - allowed_redirects:
+        updates.update(status="fail", reason="页面含跳向未允许域名的 meta refresh", reason_code="unapproved_redirect")
+    return updates, extra_redirects
+
+
 async def inspect_endpoint(domain: str, ip: str, target: dict, timeout: float = 5.0,
                            max_bytes: int = 262144) -> dict:
     """Verify HTTPS on exactly the observed IP. Cross-host redirects are never fetched."""
@@ -654,49 +706,11 @@ async def inspect_endpoint(domain: str, ip: str, target: dict, timeout: float = 
                     if parsed.query:
                         path += "?" + parsed.query
                     continue
-                body = response["body"]
-                content["body_sha256"] = hashlib.sha256(body).hexdigest()
-                content_type = response["headers"].get("content-type", "")
-                kind = _content_kind(content_type)
-                if response["truncated"]:
-                    if kind == "html":
-                        features = _PageFeatures(content["final_url"])
-                        features.feed(_decode_text(body, content_type))
-                        fingerprint = _fingerprint("html", response, features, text=" ".join(features.text), final_url=content["final_url"])
-                    elif kind == "text":
-                        fingerprint = _fingerprint("text", response, text=_decode_text(body, content_type), final_url=content["final_url"])
-                    else:
-                        fingerprint = _fingerprint("other", response, final_url=content["final_url"])
-                    content.update(kind=kind, fingerprint=fingerprint,
-                                   reason="页面超过采集大小限制，不能判断内容是否匹配", reason_code="body_limit")
-                    return result
-                if response["status"] < 200 or response["status"] >= 300:
-                    content.update(kind="other", fingerprint=_fingerprint("other", response, final_url=content["final_url"]),
-                                   reason=f"HTTP {response['status']}；可能是 WAF 或可用性故障", reason_code="http_status")
-                    return result
-                if kind == "other":
-                    content.update(kind="other", fingerprint=_fingerprint("other", response, final_url=content["final_url"]),
-                                   reason="响应不是 HTML 或文本，未进行内容特征判断", reason_code="not_html")
-                    return result
-                decoded = _decode_text(body, content_type)
-                if kind == "text":
-                    normalised = _normalise(decoded)[:32768]
-                    content.update(status="pass", reason="文本响应采集完成", reason_code="fetched_text",
-                                   title="", text=normalised, kind="text",
-                                   fingerprint=_fingerprint("text", response, text=normalised, final_url=content["final_url"]))
-                    return result
-                features = _PageFeatures(content["final_url"])
-                features.feed(decoded)
-                visible = _normalise(" ".join(features.text))[:32768]
-                fingerprint = _fingerprint("html", response, features, text=visible, final_url=content["final_url"])
-                content.update(status="pass", reason="HTTPS 页面采集完成", reason_code="fetched",
-                               title=_normalise(" ".join(features.title))[:512], text=visible,
-                               script_hosts=fingerprint["html"]["script_hosts"], form_hosts=fingerprint["html"]["form_hosts"],
-                               link_hosts=fingerprint["html"]["link_hosts"], img_hosts=fingerprint["html"]["img_hosts"],
-                               kind="html", fingerprint=fingerprint)
-                content["redirect_hosts"].extend(sorted(features.redirect_hosts))
-                if features.redirect_hosts - {domain} - allowed_redirects:
-                    content.update(status="fail", reason="页面含跳向未允许域名的 meta refresh", reason_code="unapproved_redirect")
+                updates, extra_redirects = await asyncio.to_thread(
+                    _extract_response_content, response, domain, content["final_url"], allowed_redirects,
+                )
+                content.update(updates)
+                content["redirect_hosts"].extend(extra_redirects)
                 return result
     except ssl.SSLCertVerificationError as error:
         code = "hostname_mismatch" if error.verify_code in {62, 64} else "certificate_expired" if error.verify_code == 10 else "certificate_untrusted"

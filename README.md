@@ -111,6 +111,8 @@ DNS消息的 `wire_base64` 是 dnspython 对收到响应的标准序列化，可
 | `DNSWATCH_PUBLIC_URL` | `http://127.0.0.1:8765` | 邮件中的管理页面链接 |
 | `DNSWATCH_SMTP_PASSWORD` | 空 | SMTP认证密码；仅从环境变量读取，不写入数据库或API响应 |
 | `DNSWATCH_RANGE_MAX_AGE_HOURS` | `24` | 官方地址段超过该时长标记过期，Worker会定期刷新 |
+| `DNSWATCH_TRUSTED_PROXIES` | 空 | 可信反向代理 IP/CIDR（逗号分隔），配置后才从 `X-Forwarded-For` 解析真实客户端 IP |
+| `DNSWATCH_RETENTION_DAYS` | `90` | 历史观测、已完成任务与通知保留天数（0 表示关闭自动清理；告警/基线引用及最近 10 条保留） |
 
 默认只绑定127.0.0.1。远程管理应保持Web只监听回环地址，通过企业现有HTTPS反向代理访问，并设置 `DNSWATCH_ALLOWED_HOSTS`、`DNSWATCH_COOKIE_SECURE=1` 与 `DNSWATCH_PUBLIC_URL`。直接对外监听（如 `--host 0.0.0.0`）会被拒绝，除非同时启用安全Cookie；即使启用，也应通过HTTPS代理，否则登录Cookie不会发送。当前为单管理员账号模型，没有多用户角色管理；`DNSWATCH_TOKEN` 只是可选的API自动化令牌。
 

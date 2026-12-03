@@ -91,12 +91,12 @@ async def collect_target(db: Database, settings: Settings, target_id: int, owner
     endpoints = await asyncio.gather(*(inspect(ip) for ip in all_ips[:32]))
     endpoints.extend({"ip": ip, "tls": {"status": "unknown", "reason": "单次任务最多验证32个IP，超出预算"}, "content": {"status": "unknown", "reason": "未执行"}, "checked_at": now_utc()} for ip in all_ips[32:])
     endpoint_map = {item["ip"]: item for item in endpoints}
+    official = load_networks(db, target["official_ranges"], settings.range_max_age_hours) if target.get("official_ranges") else None
     observations = []
     for resolver, answer in zip(monitored, monitored_results):
         checks = [endpoint_map[ip] for ip in answer.get("ips", []) if ip in endpoint_map]
         baseline = db.baselines(target_id, resolver["id"])
         history = db.recent_fingerprints(target_id, resolver["id"])
-        official = load_networks(db, target["official_ranges"], settings.range_max_age_hours) if target.get("official_ranges") else None
         target["_now"] = now_utc()
         result = evaluate(target, answer, reference_results, checks, baseline, history, official)
         config = evidence_config(target, resolver)
@@ -144,16 +144,28 @@ async def run_worker(db: Database, settings: Settings, *, once: bool = False, sc
     active_job = None
     first_iteration = True
     last_notification = 0.0
-    last_range_refresh = time.monotonic()
+    last_maintenance = time.monotonic()
     await refresh_if_due(db, settings)
+    if not once and settings.retention_days > 0:
+        try:
+            await asyncio.to_thread(db.prune_observations, settings.retention_days)
+        except Exception:
+            log.exception("历史数据清理失败")
     try:
         while True:
             if heartbeat.done():
                 heartbeat.result()
             ensure_lease()
-            if time.monotonic() - last_range_refresh >= 6 * 3600:
-                last_range_refresh = time.monotonic()
+            if time.monotonic() - last_maintenance >= 6 * 3600:
+                last_maintenance = time.monotonic()
                 await refresh_if_due(db, settings)
+                if settings.retention_days > 0:
+                    try:
+                        pruned = await asyncio.to_thread(db.prune_observations, settings.retention_days)
+                        if any(pruned.values()):
+                            log.info("历史数据清理完成：%s", pruned)
+                    except Exception:
+                        log.exception("历史数据清理失败")
             if time.monotonic() - last_notification >= 5:
                 last_notification = time.monotonic()
                 try:
