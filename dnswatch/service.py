@@ -26,8 +26,12 @@ RESOLVER_EVIDENCE_FIELDS = ("address", "port", "role", "transport", "doh_url", "
 
 
 def evidence_config(target: dict, resolver: dict) -> dict:
+    fields = {key: target.get(key) for key in TARGET_EVIDENCE_FIELDS}
+    checks = target.get("page_checks") or {}
+    if any(checks.get(k) for k in checks if k not in {"strategy", "form_method"}) or checks.get("strategy", "auto") != "auto":
+        fields["page_checks"] = checks
     return {
-        "target": {key: target.get(key) for key in TARGET_EVIDENCE_FIELDS},
+        "target": fields,
         "resolver": {key: resolver.get(key) for key in RESOLVER_EVIDENCE_FIELDS},
     }
 

@@ -62,7 +62,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS targets (
  id INTEGER PRIMARY KEY, domain TEXT NOT NULL, interval_seconds INTEGER NOT NULL,
  https_path TEXT NOT NULL, expected_title TEXT NOT NULL DEFAULT '',
- expected_text TEXT NOT NULL DEFAULT '', allowed_redirect_hosts TEXT NOT NULL DEFAULT '[]',
+ page_checks TEXT NOT NULL DEFAULT '{}', expected_text TEXT NOT NULL DEFAULT '', allowed_redirect_hosts TEXT NOT NULL DEFAULT '[]',
  allow_private INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1,
  content_similarity REAL NOT NULL DEFAULT 0.65, content_mode TEXT NOT NULL DEFAULT 'auto',
  strict_assets INTEGER NOT NULL DEFAULT 1, text_similarity REAL NOT NULL DEFAULT 0.85,
@@ -205,6 +205,7 @@ class Database:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             # Development databases created before newer detection settings are upgraded.
             target_columns = {
+                "page_checks": "TEXT NOT NULL DEFAULT '{}'",
                 "revision": "INTEGER NOT NULL DEFAULT 0",
                 "content_mode": "TEXT NOT NULL DEFAULT 'auto'",
                 "strict_assets": "INTEGER NOT NULL DEFAULT 1",
@@ -438,7 +439,7 @@ class Database:
         if row is None:
             return None
         item = dict(row)
-        for key in ("allowed_redirect_hosts", "ips", "reasons", "dns", "references_json", "endpoints", "result", "content"):
+        for key in ("page_checks", "allowed_redirect_hosts", "ips", "reasons", "dns", "references_json", "endpoints", "result", "content"):
             if key in item:
                 item["references" if key == "references_json" else key] = json.loads(item.pop(key))
         for key in ("enabled", "allow_private", "archived", "revoked", "strict_assets"):
@@ -491,7 +492,7 @@ class Database:
 
     def create_config(self, table: str, data: dict) -> dict:
         assert table in {"targets", "resolvers"}
-        values = {key: dump(value) if isinstance(value, list) else value for key, value in data.items()}
+        values = {key: dump(value) if isinstance(value, (dict, list)) else value for key, value in data.items()}
         values["created_at"] = now_utc()
         with self.connect() as conn:
             cursor = conn.execute(f"INSERT INTO {table}({','.join(values)}) VALUES({','.join('?' for _ in values)})", list(values.values()))
@@ -504,7 +505,7 @@ class Database:
         previous = self.get_config(table, identifier)
         if previous is None:
             return None
-        values = {key: dump(value) if isinstance(value, list) else value for key, value in data.items()}
+        values = {key: dump(value) if isinstance(value, (dict, list)) else value for key, value in data.items()}
         sensitive = {"domain", "https_path", "expected_title", "expected_text", "allowed_redirect_hosts", "allow_private", "content_similarity"} if table == "targets" else {"address", "port", "role", "transport", "doh_url"}
         invalidated = any(previous.get(key) != data[key] for key in sensitive if key in data)
         with self.connect() as conn:

@@ -16,7 +16,7 @@ def result(severity):
 
 
 def test_complete_collection_auto_verifies_only_reference_supported_addresses(db, settings, monkeypatch):
-    target = add_target(db)
+    target = add_target(db, page_checks={"strategy": "baseline"})
     watched = add_resolver(db)
     for name, address, host in [("ref1", "8.8.8.8", "one.example"), ("ref2", "9.9.9.9", "two.example")]:
         add_resolver(db, name=name, address=address, role="reference", transport="doh", doh_url=f"https://{host}/dns-query")

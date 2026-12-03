@@ -13,7 +13,8 @@ C = "8.8.8.8"
 
 
 def target(**changes):
-    return {"domain": "example.com", "_now": NOW, "expected_title": "Example", **changes}
+    return {"domain": "example.com", "_now": NOW, "expected_title": "Example",
+            "page_checks": {"strategy": "baseline"}, **changes}
 
 
 def dns(*ips, status="ok", resolver=None):

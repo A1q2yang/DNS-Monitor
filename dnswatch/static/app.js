@@ -389,10 +389,11 @@
       ${card.foot ? `<div class="stat-foot">${esc(card.foot)}</div>` : ""}
     </div>`).join("");
 
+    const configured = state.targets.filter(t => !["仅可用性","未配置特征"].includes(pageRuleStatus(t))).length;
     const health = `<div class="security-list">${[
       { icon: "server", name: "独立解析参照", desc: `${num(monitoredCount)} 台监控 · ${num(referenceCount)} 个参照`, state: referenceCount >= 2 ? "就绪" : referenceCount ? "参照不足" : "待配置", ready: referenceCount >= 2 },
       { icon: "lock", name: "TLS 身份验证", state: s.observations_24h ? "运行中" : "等待采集", ready: !!s.observations_24h },
-      { icon: "code", name: "网页特征规则", state: state.targets.some(t => t.expected_text || t.expected_title) ? "已配置" : "未配置", ready: state.targets.some(t => t.expected_text || t.expected_title) },
+      { icon: "code", name: "网页特征规则", state: `${configured}/${state.targets.length} 个目标`, ready: configured > 0 && configured === state.targets.length },
     ].map(row => `<div class="security-row"><span class="security-check">${icon(row.icon)}</span><div><strong>${esc(row.name)}</strong>${row.desc ? `<p>${esc(row.desc)}</p>` : ""}</div><span class="security-state${row.ready ? "" : " muted"}">${esc(row.state)}</span></div>`).join("")}</div>`;
 
     const activity = panel("解析活动", activityChart(d.activity || []), {
@@ -434,6 +435,25 @@
     return html;
   }
 
+  const pageStrategies = [["auto","有身份特征时对比基线"],["identity","仅校验配置的身份特征"],["baseline","校验特征并对比基线"],["availability","仅检查 HTTPS 可用性"]];
+  const pageFields = [
+    ["element","必需页面元素",128,"使用 #id 或 标签#id。"],
+    ["ignore","正文对比忽略区域",128,"使用 #id 或 标签#id。仅影响正文相似度。"],
+    ["description","页面描述包含",300,"匹配 HTML 的 meta description。"],
+    ["canonical_path","规范链接路径",500,"必须与目标同源，如 /index.html。"],
+    ["form_path","表单提交路径",500,"必须与目标同源；如果指定了 form#id，则核对此表单。"],
+    ["script_host","必需脚本域名",253,"填写域名，不含协议或路径。"],
+  ];
+  function pageRuleStatus(t) {
+    const p = t.page_checks || {};
+    if (p.strategy === "availability") return "仅可用性";
+    if (p.strategy === "baseline") return "已配置基线对比";
+    return t.expected_title || t.expected_text || pageFields.some(([key])=>key!=="ignore" && p[key]) ? "已配置特征" : "未配置特征";
+  }
+  function pageRuleDetails(p = {}) {
+    return [["检测策略",pageStrategies.find(([key])=>key===(p.strategy || "auto"))[1]],
+      ...pageFields.filter(([key])=>p[key]).map(([key,label])=>[label,key==="form_path" ? (p.form_method || "post").toUpperCase()+" "+p[key] : p[key]])];
+  }
   function renderTargets() {
     const items = state.targets.filter(t => !state.filters.search || t.domain.toLowerCase().includes(state.filters.search.toLowerCase()));
     const rows = items.map(t => {
@@ -454,7 +474,7 @@
         <td class="target-domain">${domainCell(t.domain, t.https_path || "/")}</td>
         <td class="target-status">${badge(t.enabled ? "normal" : "unknown", t.enabled ? "监控中" : "已暂停")}</td>
         <td class="target-interval"><span class="target-compact-label" aria-hidden="true">间隔 </span><span class="mono">${esc(interval)}</span></td>
-        <td class="target-verification">${t.expected_title || t.expected_text ? '<span class="cell-main">已配置特征</span>' : '<span class="text-muted">基础</span>'}</td>
+        <td class="target-verification">${esc(pageRuleStatus(t))}</td>
         <td class="target-last-scan"><span class="target-compact-label" aria-hidden="true">最近 </span><time class="mono" datetime="${esc(t.last_scan_at || "")}" title="${esc(date(t.last_scan_at, true))}">${esc(timeAgo(t.last_scan_at))}</time></td>
         <td class="target-controls"><div class="table-actions target-actions">${actions}</div></td>
       </tr>`;
@@ -1059,8 +1079,11 @@
           <details class="form-group">
             <summary>网页特征（可选）</summary>
             <div class="form-group-body">
+              ${selectField("page_strategy","内容检测策略",pageStrategies,t.page_checks?.strategy || "auto","没有身份特征时，默认不按正文或布局变化判定异常。危险跳转仍会检查。")}
               ${field("expected_title", "预期标题", t.expected_title, { maxlength: 500 })}
               ${field("expected_text", "预期正文", t.expected_text, { textarea: true, maxlength: 2000 })}
+              <div class="form-grid">${pageFields.map(([key,label,max,hint])=>field("page_"+key,label,t.page_checks?.[key] || "",{maxlength:max,hint})).join("")}
+              ${selectField("page_form_method","表单提交方式",[["post","POST"],["get","GET"]],t.page_checks?.form_method || "post")}</div>
               ${field("allowed_redirect_hosts", "允许跳转域名", (t.allowed_redirect_hosts || []).join("\n"), {
                 textarea: true, requirement: "一行一个，最多 20 个。", hint: "允许的跨域跳转仅记录结果，不跟随抓取。", maxlength: 6000,
               })}
@@ -1112,7 +1135,7 @@
       ["地址族", t.ip_families === "ipv4" ? "仅 IPv4" : t.ip_families === "ipv6" ? "仅 IPv6" : "A + AAAA"],
       ["内容模式", mode], ["严格资源", t.strict_assets !== false ? "是" : "否"],
       ["正文相似度阈值", t.text_similarity ?? 0.85], ["结构相似度阈值", t.structure_similarity ?? 0.90],
-      ["预期标题", t.expected_title || "未配置"], ["预期正文", t.expected_text || "未配置"],
+      ...pageRuleDetails(t.page_checks), ["预期标题", t.expected_title || "未配置"], ["预期正文", t.expected_text || "未配置"],
       ["允许跳转", (t.allowed_redirect_hosts || []).join("、") || "未配置"],
       ["官方地址段", t.official_ranges === "microsoft365" ? "Microsoft 365" : "未启用"],
       ["允许内网地址", t.allow_private ? "是" : "否"], ["状态", t.enabled ? "监控中" : "已暂停"],
@@ -1310,7 +1333,7 @@
       ["地址族", cfg.ip_families === "ipv4" ? "仅 IPv4" : cfg.ip_families === "ipv6" ? "仅 IPv6" : "A + AAAA"],
       ["严格资源", cfg.strict_assets === false ? "否" : "是"],
       ["正文阈值", cfg.text_similarity ?? 0.85], ["结构阈值", cfg.structure_similarity ?? 0.90],
-      ["预期标题", cfg.expected_title || "未配置"], ["预期正文", cfg.expected_text || "未配置"],
+      ...pageRuleDetails(cfg.page_checks), ["预期标题", cfg.expected_title || "未配置"], ["预期正文", cfg.expected_text || "未配置"],
       ["允许跳转", (cfg.allowed_redirect_hosts || []).join("、") || "未配置"],
       ["官方地址段", official.source ? `${official.source} · ${official.status}` : "未启用"],
       ["基线候选", result.baseline_eligible ? "满足" : "不满足"], ["候选 IP", candidates.join("、") || "无"],
@@ -1548,6 +1571,8 @@
           domain: String(data.get("domain") || "").trim(),
           interval_seconds: Number(data.get("interval_seconds")),
           https_path: String(data.get("https_path") || "/").trim(),
+          page_checks: {strategy:String(data.get("page_strategy") || "auto"),form_method:String(data.get("page_form_method") || "post"),
+            ...Object.fromEntries(pageFields.map(([key])=>[key,String(data.get("page_"+key) || "").trim()]))},
           expected_title: String(data.get("expected_title") || "").trim(),
           expected_text: String(data.get("expected_text") || "").trim(),
           allowed_redirect_hosts: String(data.get("allowed_redirect_hosts") || "").split(/[\n,，]/).map(v => v.trim()).filter(Boolean),

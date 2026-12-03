@@ -21,6 +21,7 @@ from collections import Counter
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 import ipaddress
+import unicodedata
 from urllib.parse import urlsplit
 
 
@@ -54,6 +55,18 @@ def _ips(values):
 
 def _normal(value):
     return " ".join(str(value or "").casefold().split())
+
+
+def _page_text(value):
+    return _normal(unicodedata.normalize("NFKC", str(value or "")))
+
+
+def _compare_page(target):
+    checks = target.get("page_checks") or {}
+    strategy = checks.get("strategy", "auto")
+    anchors = (target.get("expected_title"), target.get("expected_text"), checks.get("element"),
+               checks.get("description"), checks.get("form_path"), checks.get("canonical_path"), checks.get("script_host"))
+    return strategy == "baseline" or (strategy == "auto" and any(anchors))
 
 
 def _host(value):
@@ -162,15 +175,15 @@ def _legacy_page_assessment(target, page, trusted):
     checked = False
     dangerous_redirect = False
     origin = _host(target.get("domain") or target.get("hostname") or target.get("name"))
-    expected_title = _normal(target.get("expected_title"))
-    expected_text = _normal(target.get("expected_text"))
+    expected_title = _page_text(target.get("expected_title"))
+    expected_text = _page_text(target.get("expected_text"))
     if expected_title:
         checked = True
-        if expected_title not in _normal(page.get("title")):
+        if expected_title not in _page_text(page.get("title")):
             reasons.append("页面标题不符合已配置特征")
     if expected_text:
         checked = True
-        if expected_text not in _normal(page.get("text")):
+        if expected_text not in _page_text(page.get("text")):
             reasons.append("页面缺少已配置的关键内容")
 
     allowed = {_host(host) for host in target.get("allowed_redirect_hosts", []) if _host(host)}
@@ -198,7 +211,7 @@ def _legacy_page_assessment(target, page, trusted):
             reasons.append(f"页面新增可信基线之外的外部{label}域名：" + ", ".join(sorted(additions)))
 
     if not checked:
-        if samples:
+        if samples and _compare_page(target) and not (target.get("page_checks") or {}).get("ignore"):
             try:
                 threshold = min(1.0, max(0.0, float(target.get("content_similarity", 0.65))))
             except (TypeError, ValueError):
@@ -228,7 +241,7 @@ def _legacy_page_assessment(target, page, trusted):
     return ("fail" if reasons else "pass" if checked else "unknown"), reasons, dangerous_redirect, True
 
 
-def _enhanced_page_assessment(target, page, fingerprint, refs):
+def _enhanced_page_assessment(target, page, fingerprint, refs, history=None):
     """Compare bounded response fingerprints against trusted and recent samples.
 
     Drift is a content mismatch (usually low) while a new external form or a
@@ -250,15 +263,15 @@ def _enhanced_page_assessment(target, page, fingerprint, refs):
     dangerous_redirect = False
     escalate = False
     origin = _host(target.get("domain") or target.get("hostname") or target.get("name"))
-    expected_title = _normal(target.get("expected_title"))
-    expected_text = _normal(target.get("expected_text"))
+    expected_title = _page_text(target.get("expected_title"))
+    expected_text = _page_text(target.get("expected_text"))
     if expected_title:
         checked = True
-        if expected_title not in _normal(page.get("title")):
+        if expected_title not in _page_text(page.get("title")):
             reasons.append("页面标题不符合已配置特征")
     if expected_text:
         checked = True
-        if expected_text not in _normal(page.get("text")):
+        if expected_text not in _page_text(page.get("text")):
             reasons.append("页面缺少已配置的关键内容")
 
     allowed = {_host(host) for host in target.get("allowed_redirect_hosts", []) if _host(host)}
@@ -275,7 +288,8 @@ def _enhanced_page_assessment(target, page, fingerprint, refs):
             reasons.append("页面跳转到未允许的域名：" + ", ".join(outside))
 
     current_kind = fingerprint.get("kind")
-    reference_kinds = {ref["fingerprint"].get("kind") for ref in refs if ref["fingerprint"].get("kind")}
+    drift_refs = refs if _compare_page(target) else []
+    reference_kinds = {ref["fingerprint"].get("kind") for ref in drift_refs if ref["fingerprint"].get("kind")}
     if mode in {"html", "text"} and current_kind in {"html", "text"} and current_kind != mode:
         checked = True
         reasons.append(f"响应类型为 {current_kind}，与配置的 {mode} 检测模式不符")
@@ -284,9 +298,18 @@ def _enhanced_page_assessment(target, page, fingerprint, refs):
         reasons.append(f"响应类型从 {'/'.join(sorted(reference_kinds))} 变为 {current_kind}")
 
     best_text, best_structure, best_ratio = None, None, None
-    if len(_normal(page.get("text"))) >= 100:
-        for ref in refs:
-            similarity = _text_similarity(page.get("text"), ref.get("text"))
+    ignore = (target.get("page_checks") or {}).get("ignore")
+    current_text = fingerprint.get("comparison_text") if ignore else page.get("text")
+    if len(_normal(current_text)) >= 100:
+        # A selector change makes older text incomparable. Keep the trusted
+        # references for structure and use normal samples only to seed filtered text.
+        text_refs = [ref for ref in drift_refs if ref["fingerprint"].get("ignore") == (ignore or None)]
+        if ignore and drift_refs and not text_refs:
+            text_refs = [ref for ref in _fingerprint_refs([], history)
+                         if ref["fingerprint"].get("ignore") == ignore]
+        for ref in text_refs:
+            ref_text = ref["fingerprint"].get("comparison_text") if ignore else ref.get("text")
+            similarity = _text_similarity(current_text, ref_text)
             if similarity is not None and (best_text is None or similarity > best_text):
                 best_text = similarity
     text_threshold = float(target.get("text_similarity", 0.85))
@@ -301,7 +324,7 @@ def _enhanced_page_assessment(target, page, fingerprint, refs):
     current_tags = current_html.get("dom_tags") or []
     current_elements = current_html.get("elements") or len(current_tags)
     if len(current_tags) >= 10:
-        for ref in refs:
+        for ref in drift_refs:
             ref_html = ref["fingerprint"].get("html") or {}
             ref_tags = ref_html.get("dom_tags") or []
             similarity = _tag_similarity(current_tags, ref_tags)
@@ -333,17 +356,17 @@ def _enhanced_page_assessment(target, page, fingerprint, refs):
         previous = {host for host in previous if host and host != origin}
         additions = sorted(current - previous)
         removals = sorted(previous - current)
-        if additions:
+        if additions and (drift_refs or key in {"form_hosts", "script_hosts"}):
             checked = True
             reasons.append(f"页面新增可信样本之外的外部{label}域名：" + ", ".join(additions))
             if key == "form_hosts" or (key == "script_hosts" and target.get("strict_assets", True)):
                 escalate = True
-        if removals and key in {"form_hosts", "script_hosts"}:
+        if removals and drift_refs and key in {"form_hosts", "script_hosts"}:
             checked = True
             reasons.append(f"页面缺少可信样本中已有的外部{label}域名：" + ", ".join(removals))
 
     current_meta = current_html.get("meta") or {}
-    reference_meta = [(ref["fingerprint"].get("html") or {}).get("meta") or {} for ref in refs]
+    reference_meta = [(ref["fingerprint"].get("html") or {}).get("meta") or {} for ref in drift_refs]
     for key in ("description", "og:title", "og:description", "og:url", "canonical"):
         recorded_values = {meta.get(key) for meta in reference_meta if meta.get(key)}
         if recorded_values and current_meta.get(key) not in recorded_values:
@@ -374,10 +397,36 @@ def _enhanced_page_assessment(target, page, fingerprint, refs):
 def _page_assessment(target, page, trusted, history=None):
     fingerprint = page.get("fingerprint") if isinstance(page, dict) else None
     refs = _fingerprint_refs(trusted, history)
+    checks = target.get("page_checks") or {}
+    availability = checks.get("strategy") == "availability"
+    if availability:
+        target = {**target, "expected_title": "", "expected_text": "", "content_mode": "auto"}
     if isinstance(fingerprint, dict) and refs:
-        return _enhanced_page_assessment(target, page, fingerprint, refs)
-    status, reasons, dangerous_redirect, fetched = _legacy_page_assessment(target, page, trusted)
-    return status, reasons, dangerous_redirect, fetched, {}
+        status, reasons, dangerous_redirect, fetched, metrics = _enhanced_page_assessment(target, page, fingerprint, refs, history)
+    else:
+        status, reasons, dangerous_redirect, fetched = _legacy_page_assessment(target, page, trusted)
+        metrics = {}
+    if not fetched or availability:
+        if availability and status != "fail":
+            status, fetched = "unknown", False
+        return status, reasons, dangerous_redirect, fetched, metrics
+
+    html = (fingerprint or {}).get("html") or {}
+    requirements = [
+        ("element", html.get("element_found"), "缺少必需页面元素"),
+        ("description", _page_text(checks.get("description")) in _page_text((html.get("meta") or {}).get("description")), "页面描述不符合配置"),
+        ("canonical_path", html.get("canonical_matches"), "页面规范链接与配置的同源路径不符"),
+        ("form_path", html.get("form_matches"), "表单提交方式或同源路径不符合配置"),
+        ("script_host", checks.get("script_host") in (html.get("script_hosts") or []), "缺少指定来源的脚本"),
+    ]
+    for key, matched, message in requirements:
+        if checks.get(key):
+            if not matched:
+                reasons.append(message)
+                status = "fail"
+            elif status == "unknown":
+                status = "pass"
+    return status, reasons, dangerous_redirect, fetched, metrics
 
 
 

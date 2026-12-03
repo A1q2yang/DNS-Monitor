@@ -388,10 +388,26 @@ async def query_dns(domain: str, resolver: dict, timeout: float = 5.0,
     return result
 
 
+def _same_origin_path(url, origin, path):
+    try:
+        parsed = urlsplit(url)
+        return (parsed.scheme == "https" and parsed.hostname == urlsplit(origin).hostname
+                and parsed.port in {None, 443} and parsed.username is None and parsed.password is None
+                and (parsed.path or "/") == path)
+    except ValueError:
+        return False
+
+
 class _PageFeatures(HTMLParser):
-    def __init__(self, base_url: str):
+    def __init__(self, base_url: str, checks=None):
         super().__init__(convert_charrefs=True)
         self.base_url, self.base_seen = base_url, False
+        self.document_url = base_url
+        self.checks = checks or {}
+        self.element_found = False
+        self.form_matches = []
+        self.ignore_stack = []
+        self.comparison_text = []
         self.title, self.text = [], []
         self.in_title, self.ignored = False, 0
         self.form_hosts, self.redirect_hosts = set(), set()
@@ -417,6 +433,13 @@ class _PageFeatures(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        element_id = attrs.get("id")
+        selectors = {"#" + element_id, tag + "#" + element_id} if element_id else set()
+        if self.checks.get("element") in selectors:
+            self.element_found = True
+        if self.ignore_stack or self.checks.get("ignore") in selectors:
+            if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+                self.ignore_stack.append(tag)
         if len(self.tags) < 1000:
             self.tags.append(tag)
         if tag == "base" and attrs.get("href") and not self.base_seen:
@@ -439,7 +462,13 @@ class _PageFeatures(HTMLParser):
             if attrs.get("integrity"):
                 self.integrity.append(attrs["integrity"])
         if tag == "form":
-            host = self._host(attrs.get("action") or self.base_url)
+            form_path = self.checks.get("form_path")
+            selector = self.checks.get("element") or ""
+            if form_path and (not selector.startswith("form#") or selector in selectors):
+                action = self._url(attrs.get("action") or self.document_url)
+                self.form_matches.append(_same_origin_path(action, self.document_url, form_path)
+                                         and (attrs.get("method") or "get").lower() == self.checks.get("form_method", "post"))
+            host = self._host(attrs.get("action") or self.document_url)
             if host:
                 self.form_hosts.add(host)
         if tag == "meta":
@@ -465,6 +494,9 @@ class _PageFeatures(HTMLParser):
                 self.images.append(url)
 
     def handle_endtag(self, tag):
+        if tag in self.ignore_stack:
+            while self.ignore_stack.pop() != tag:
+                pass
         if tag == "title":
             self.in_title = False
         if tag in {"h1", "h2"} and self.heading_tag == tag:
@@ -485,6 +517,8 @@ class _PageFeatures(HTMLParser):
             self.heading_buffer.append(data)
         if not self.ignored:
             self.text.append(data)
+            if self.checks.get("ignore") and not self.ignore_stack:
+                self.comparison_text.append(data)
 
 
 def _normalise(value: str) -> str:
@@ -610,7 +644,7 @@ def _empty_endpoint(ip: str, domain: str, path: str) -> dict:
 
 
 def _extract_response_content(response: dict, domain: str, final_url: str,
-                              allowed_redirects: set[str]) -> tuple[dict, list[str]]:
+                              allowed_redirects: set[str], checks=None) -> tuple[dict, list[str]]:
     """CPU-bound HTML/text parsing and fingerprinting, run off the event loop."""
     body = response["body"]
     content_type = response["headers"].get("content-type", "")
@@ -644,10 +678,19 @@ def _extract_response_content(response: dict, domain: str, final_url: str,
                        title="", text=normalised, kind="text",
                        fingerprint=_fingerprint("text", response, text=normalised, final_url=final_url))
         return updates, extra_redirects
-    features = _PageFeatures(final_url)
+    checks = checks or {}
+    features = _PageFeatures(final_url, checks)
     features.feed(decoded)
     visible = _normalise(" ".join(features.text))[:32768]
     fingerprint = _fingerprint("html", response, features, text=visible, final_url=final_url)
+    html = fingerprint["html"]
+    html["element_found"] = features.element_found
+    html["form_matches"] = bool(features.form_matches) and all(features.form_matches)
+    html["canonical_matches"] = bool(features.canonical) and _same_origin_path(
+        features.canonical, final_url, checks.get("canonical_path"))
+    if checks.get("ignore"):
+        fingerprint["ignore"] = checks["ignore"]
+        fingerprint["comparison_text"] = _normalise(" ".join(features.comparison_text))[:32768]
     updates.update(status="pass", reason="HTTPS 页面采集完成", reason_code="fetched",
                    title=_normalise(" ".join(features.title))[:512], text=visible,
                    script_hosts=fingerprint["html"]["script_hosts"], form_hosts=fingerprint["html"]["form_hosts"],
@@ -707,7 +750,7 @@ async def inspect_endpoint(domain: str, ip: str, target: dict, timeout: float = 
                         path += "?" + parsed.query
                     continue
                 updates, extra_redirects = await asyncio.to_thread(
-                    _extract_response_content, response, domain, content["final_url"], allowed_redirects,
+                    _extract_response_content, response, domain, content["final_url"], allowed_redirects, target.get("page_checks"),
                 )
                 content.update(updates)
                 content["redirect_hosts"].extend(extra_redirects)

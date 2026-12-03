@@ -2,6 +2,7 @@
 
 import ipaddress
 import re
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -26,11 +27,44 @@ def normalize_domain(value: str) -> str:
     return value
 
 
+class PageChecks(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    strategy: Literal["auto", "identity", "baseline", "availability"] = "auto"
+    element: str = Field(default="", max_length=128)
+    ignore: str = Field(default="", max_length=128)
+    description: str = Field(default="", max_length=300)
+    canonical_path: str = Field(default="", max_length=500)
+    form_path: str = Field(default="", max_length=500)
+    form_method: Literal["get", "post"] = "post"
+    script_host: str = Field(default="", max_length=253)
+
+    @field_validator("element", "ignore")
+    @classmethod
+    def selector(cls, value):
+        if value and not re.fullmatch(r"(?:[a-z][a-z0-9-]*)?#[A-Za-z_][A-Za-z0-9_:-]*", value):
+            raise ValueError("请输入 #id 或 标签#id")
+        return value
+
+    @field_validator("canonical_path", "form_path")
+    @classmethod
+    def same_origin_path(cls, value):
+        if value and (not value.startswith("/") or value.startswith("//") or
+                      any(ord(c) <= 32 or c in "?#" or c == chr(92) for c in value)):
+            raise ValueError("请输入同源路径，以 / 开头，不含查询参数或片段")
+        return value
+
+    @field_validator("script_host")
+    @classmethod
+    def host(cls, value):
+        return normalize_domain(value) if value else ""
+
+
 class TargetInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     domain: str
     interval_seconds: int = Field(default=300, ge=30, le=86400)
     https_path: str = Field(default="/", max_length=2048)
+    page_checks: PageChecks = Field(default_factory=PageChecks)
     expected_title: str = Field(default="", max_length=500)
     expected_text: str = Field(default="", max_length=2000)
     allowed_redirect_hosts: list[str] = Field(default_factory=list, max_length=20)
