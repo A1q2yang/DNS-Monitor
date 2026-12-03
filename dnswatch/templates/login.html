@@ -4,25 +4,30 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#f6f7fa">
+  <meta name="theme-color" content="#f7f8fa">
   <title>登录 · DNS Monitor</title>
   <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}">
   <script src="/static/login.js?v={{ asset_version }}" defer></script>
 </head>
 <body class="auth-page">
   <main class="auth-shell">
-    <section class="auth-brand" aria-label="DNS Monitor">
-      <span class="brand-mark auth-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M16 3 27 7v9c0 6-5 10-11 13C10 26 5 22 5 16V7Z"/><path d="m11 16 3.5 3.5L22 12"/></svg></span>
+    <div class="auth-brand" aria-label="DNS Monitor">
+      <span class="brand-mark auth-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32"><path d="M16 3.5 26.5 7.5v8.5c0 6.2-4.6 10.6-10.5 12.8C10.1 26.6 5.5 22.2 5.5 16V7.5Z"/><path d="m11.5 16 3.2 3.2 6.2-6.4"/></svg>
+      </span>
       <h1>DNS Monitor</h1>
-    </section>
+    </div>
     <section class="auth-card" aria-labelledby="login-title">
       <h2 id="login-title">登录</h2>
-      <!-- JS 绑定提交处理后才启用按钮。POST 保证意外的原生提交也不会把凭证写入 URL。 -->
       <form id="login-form" class="auth-form" method="post" novalidate>
-        <label for="login-username">用户名</label>
-        <input id="login-username" name="username" type="text" autocomplete="username" required maxlength="64" autofocus>
-        <label for="login-password">密码</label>
-        <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="256">
+        <div class="form-field">
+          <label for="login-username">用户名</label>
+          <input id="login-username" name="username" type="text" autocomplete="username" required maxlength="64" autofocus>
+        </div>
+        <div class="form-field">
+          <label for="login-password">密码</label>
+          <input id="login-password" name="password" type="password" autocomplete="current-password" required maxlength="256">
+        </div>
         <p id="login-error" class="auth-error" role="alert" hidden></p>
         <button id="login-submit" class="button button-primary auth-submit" type="submit" disabled>登录</button>
       </form>

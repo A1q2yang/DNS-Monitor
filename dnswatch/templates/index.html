@@ -4,52 +4,98 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#f6f7fa">
-  <title>DNS Monitor · 安全监控</title>
+  <meta name="theme-color" content="#f7f8fa">
+  <title>DNS Monitor</title>
   <link rel="stylesheet" href="/static/style.css?v={{ asset_version }}">
   <script src="/static/app.js?v={{ asset_version }}" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">跳转至主要内容</a>
-  <!-- 保留导航名称与状态；产品原理集中在按需帮助，避免在每个页面重复。 -->
+
   <aside class="sidebar" id="sidebar" aria-label="主导航">
     <a class="brand" href="#overview" aria-label="DNS Monitor 首页">
-      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M16 3 27 7v9c0 6-5 10-11 13C10 26 5 22 5 16V7Z"/><path d="m11 16 3.5 3.5L22 12"/></svg></span>
-      <span><strong>DNS Monitor</strong></span>
+      <span class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 32 32"><path d="M16 3.5 26.5 7.5v8.5c0 6.2-4.6 10.6-10.5 12.8C10.1 26.6 5.5 22.2 5.5 16V7.5Z"/><path d="m11.5 16 3.2 3.2 6.2-6.4"/></svg>
+      </span>
+      <span class="brand-name">DNS Monitor</span>
     </a>
+
     <nav class="navigation">
-      <a href="#overview" class="nav-item active" data-view="overview"><span class="nav-icon" data-icon="grid"></span><span>监控总览</span></a>
-      <a href="#targets" class="nav-item" data-view="targets"><span class="nav-icon" data-icon="globe"></span><span>监控目标</span><span id="target-count" class="nav-count">0</span></a>
-      <a href="#observations" class="nav-item" data-view="observations"><span class="nav-icon" data-icon="layers"></span><span>解析记录</span></a>
-      <a href="#alerts" class="nav-item" data-view="alerts"><span class="nav-icon" data-icon="bell"></span><span>告警事件</span><span id="alert-count" class="nav-count alert-count" hidden>0</span></a>
-      <a href="#baselines" class="nav-item" data-view="baselines"><span class="nav-icon" data-icon="shield"></span><span>可信与官方段</span></a>
-      <a href="#resolvers" class="nav-item" data-view="resolvers"><span class="nav-icon" data-icon="server"></span><span>DNS 配置</span></a>
-      <a href="#settings" id="nav-settings" class="nav-item" data-view="settings"><span class="nav-icon" data-icon="lock"></span><span>系统设置</span></a>
-      <a href="#users" id="nav-users" class="nav-item" data-view="users"><span class="nav-icon" data-icon="key"></span><span>用户管理</span></a>
+      <div class="nav-group">
+        <a href="#overview" class="nav-item active" data-view="overview"><span class="nav-icon" data-icon="grid"></span><span>总览</span></a>
+        <a href="#targets" class="nav-item" data-view="targets"><span class="nav-icon" data-icon="globe"></span><span>监控目标</span><span id="target-count" class="nav-count">0</span></a>
+        <a href="#observations" class="nav-item" data-view="observations"><span class="nav-icon" data-icon="layers"></span><span>解析记录</span></a>
+        <a href="#alerts" class="nav-item" data-view="alerts"><span class="nav-icon" data-icon="bell"></span><span>告警事件</span><span id="alert-count" class="nav-count alert-count" hidden>0</span></a>
+      </div>
+      <div class="nav-group">
+        <a href="#baselines" class="nav-item" data-view="baselines"><span class="nav-icon" data-icon="shield"></span><span>可信基线</span></a>
+        <a href="#resolvers" class="nav-item" data-view="resolvers"><span class="nav-icon" data-icon="server"></span><span>DNS 服务器</span></a>
+      </div>
+      <div class="nav-group">
+        <a href="#settings" id="nav-settings" class="nav-item" data-view="settings"><span class="nav-icon" data-icon="lock"></span><span>系统设置</span></a>
+        <a href="#users" id="nav-users" class="nav-item" data-view="users"><span class="nav-icon" data-icon="key"></span><span>用户管理</span></a>
+      </div>
     </nav>
-    <div class="topbar-tools"><span id="connection-status" class="connection-status" role="status"><i class="status-dot"></i><span>连接中</span></span><button class="icon-button" data-action="help" title="使用帮助" aria-label="使用帮助"><span data-icon="help"></span></button><details class="account-menu" id="account-menu">
-        <summary aria-label="账户菜单"><span class="avatar" id="user-avatar" aria-hidden="true">本</span></summary>
-        <div class="account-menu-content">
-          <strong id="account-name"></strong>
-          <button type="button" class="text-button" data-action="auth">修改密码</button>
-          <button type="button" class="text-button" data-action="logout">退出登录</button>
-        </div>
-      </details></div>
+
+    <div class="sidebar-footer">
+      <span id="connection-status" class="connection-status" role="status"><i class="status-dot"></i><span>连接中</span></span>
+      <div class="sidebar-actions">
+        <button class="icon-button" data-action="help" title="使用帮助" aria-label="使用帮助"><span data-icon="help"></span></button>
+        <details class="account-menu" id="account-menu">
+          <summary aria-label="账户菜单"><span class="avatar" id="user-avatar" aria-hidden="true">A</span></summary>
+          <div class="account-menu-content">
+            <strong id="account-name"></strong>
+            <button type="button" class="menu-item" data-action="auth">修改密码</button>
+            <button type="button" class="menu-item danger" data-action="logout">退出登录</button>
+          </div>
+        </details>
+      </div>
+    </div>
   </aside>
+
   <div class="mobile-scrim" id="mobile-scrim" hidden></div>
+
   <main id="main" class="main" tabindex="-1">
     <header class="topbar">
-      <div class="breadcrumbs"><button class="icon-button menu-toggle" id="mobile-menu-toggle" data-action="menu" aria-label="展开导航" aria-controls="sidebar" aria-expanded="false"><span data-icon="menu"></span></button></div>
-
+      <button class="icon-button menu-toggle" id="mobile-menu-toggle" data-action="menu" aria-label="展开导航" aria-controls="sidebar" aria-expanded="false"><span data-icon="menu"></span></button>
+      <span class="topbar-brand">DNS Monitor</span>
     </header>
+
     <div class="workspace">
-      <section class="page-heading"><div class="page-identity"><h1 id="page-title">监控总览</h1><span id="updated-at">每 15 秒自动刷新</span></div><div class="heading-actions"><button class="button button-secondary" data-action="refresh" id="refresh-button"><span data-icon="refresh"></span><span>刷新</span></button><button class="button button-primary" data-action="primary" id="primary-button"><span id="primary-icon" data-icon="plus"></span><span id="primary-label">添加监控目标</span></button></div></section>
+      <header class="page-heading">
+        <div class="page-identity">
+          <h1 id="page-title">总览</h1>
+          <span id="updated-at" class="updated-at"></span>
+        </div>
+        <div class="heading-actions">
+          <button class="button button-secondary" data-action="refresh" id="refresh-button" aria-label="刷新数据"><span data-icon="refresh"></span><span>刷新</span></button>
+          <button class="button button-primary" data-action="primary" id="primary-button"><span id="primary-icon" data-icon="plus"></span><span id="primary-label">添加监控目标</span></button>
+        </div>
+      </header>
+
       <div id="notice" class="notice" role="status" hidden></div>
-      <section id="view" aria-busy="true"><div class="initial-loading"><span class="spinner"></span><span>正在读取监控数据…</span></div></section>
+      <section id="view" aria-busy="true">
+        <div class="initial-loading"><span class="spinner"></span><span>加载中…</span></div>
+      </section>
     </div>
   </main>
-  <dialog id="modal" class="modal" aria-labelledby="modal-title"><div class="modal-heading"><div><h2 id="modal-title"></h2></div><button class="icon-button" data-action="close-modal" aria-label="关闭窗口"><span data-icon="close"></span></button></div><div id="modal-body"></div></dialog>
-  <dialog id="evidence" class="evidence-drawer" aria-labelledby="evidence-title"><div class="drawer-heading"><div><h2 id="evidence-title">解析证据</h2></div><button class="icon-button" data-action="close-evidence" aria-label="关闭证据面板"><span data-icon="close"></span></button></div><div id="evidence-body" class="drawer-body"></div></dialog>
+
+  <dialog id="modal" class="modal" aria-labelledby="modal-title">
+    <div class="modal-heading">
+      <h2 id="modal-title"></h2>
+      <button class="icon-button" data-action="close-modal" aria-label="关闭窗口"><span data-icon="close"></span></button>
+    </div>
+    <div id="modal-body"></div>
+  </dialog>
+
+  <dialog id="evidence" class="evidence-drawer" aria-labelledby="evidence-title">
+    <div class="drawer-heading">
+      <h2 id="evidence-title">解析证据</h2>
+      <button class="icon-button" data-action="close-evidence" aria-label="关闭证据面板"><span data-icon="close"></span></button>
+    </div>
+    <div id="evidence-body" class="drawer-body"></div>
+  </dialog>
+
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 </body>
 </html>
